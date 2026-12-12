@@ -9,7 +9,12 @@ import {
   resolveNpmCacheDir,
   runNpmInstall,
 } from '../scripts/npm-install.mjs';
-import { classifyTestSource, defaultConcurrency, partitionTestFiles } from '../scripts/test.mjs';
+import {
+  classifyTestSource,
+  defaultConcurrency,
+  defaultTestTimeout,
+  partitionTestFiles,
+} from '../scripts/test.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TEST_DIR = join(REPO_ROOT, 'test');
@@ -76,6 +81,8 @@ test('classifyTestSource and defaultConcurrency return bounded per-OS settings',
     }),
     { unit: 2, browser: 1 },
   );
+  assert.equal(defaultTestTimeout('unit'), 60_000);
+  assert.equal(defaultTestTimeout('browser'), 120_000);
 });
 
 test('npm-install helper builds offline-first cached args and retries only transient failures', async () => {

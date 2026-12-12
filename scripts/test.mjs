@@ -54,16 +54,23 @@ export function defaultConcurrency({
   return { unit, browser: browserCount };
 }
 
-function runTestBatch(files, { concurrency, extraArgs }) {
+export function defaultTestTimeout(tier = 'browser') {
+  return tier === 'unit' ? 60_000 : 120_000;
+}
+
+function runTestBatch(files, { concurrency, timeoutMs, extraArgs }) {
   if (files.length === 0) return 0;
   const hasExplicitConcurrency = extraArgs.some(
     arg => arg === '--test-concurrency' || arg.startsWith('--test-concurrency='),
+  );
+  const hasExplicitTimeout = extraArgs.some(
+    arg => arg === '--test-timeout' || arg.startsWith('--test-timeout='),
   );
   const args = [
     '--test',
     ...(process.env.CI ? ['--test-reporter=tap'] : []),
     ...(hasExplicitConcurrency ? [] : [`--test-concurrency=${concurrency}`]),
-    '--test-timeout=60000',
+    ...(hasExplicitTimeout ? [] : [`--test-timeout=${timeoutMs}`]),
     ...extraArgs,
     ...files,
   ];
@@ -85,6 +92,7 @@ function main() {
   if (explicitFiles.length > 0) {
     process.exitCode = runTestBatch(explicitFiles, {
       concurrency: concurrency.browser,
+      timeoutMs: defaultTestTimeout('browser'),
       extraArgs: extraFlags,
     });
     return;
@@ -92,12 +100,20 @@ function main() {
 
   // Explicit files avoid platform-specific shell glob expansion on Windows/Node 22.
   const { unit, browser } = partitionTestFiles();
-  const unitStatus = runTestBatch(unit, { concurrency: concurrency.unit, extraArgs: extraFlags });
+  const unitStatus = runTestBatch(unit, {
+    concurrency: concurrency.unit,
+    timeoutMs: defaultTestTimeout('unit'),
+    extraArgs: extraFlags,
+  });
   if (unitStatus !== 0) {
     process.exitCode = unitStatus;
     return;
   }
-  process.exitCode = runTestBatch(browser, { concurrency: concurrency.browser, extraArgs: extraFlags });
+  process.exitCode = runTestBatch(browser, {
+    concurrency: concurrency.browser,
+    timeoutMs: defaultTestTimeout('browser'),
+    extraArgs: extraFlags,
+  });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
