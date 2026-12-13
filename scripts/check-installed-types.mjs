@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -134,6 +134,29 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
 }
 `;
 
+async function assertDisposableLibReferences(distDir) {
+  const checked = [];
+  async function walk(dir) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.d.ts')) {
+        const text = await readFile(full, 'utf8');
+        if (/\bSymbol\.(?:asyncDispose|dispose)\b/.test(text)) {
+          checked.push(full);
+          assert.match(
+            text,
+            /^\/\/\/\s*<reference\s+lib=["']esnext\.disposable["'](?:\s+preserve=["']true["'])?\s*\/>/m,
+            `${full} references Symbol.dispose/asyncDispose without an emitted esnext.disposable lib reference`,
+          );
+        }
+      }
+    }
+  }
+  await walk(distDir);
+  assert.ok(checked.length >= 2, `Expected at least 2 .d.ts files with disposable symbols, found ${checked.length}`);
+}
+
 export async function checkInstalledTypes(npm, tarball, baseEnv) {
   const directory = await mkdtemp(join(tmpdir(), 'jev-types-consumer-'));
   try {
@@ -154,6 +177,7 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
       { code: 'ENOENT' },
       '@typesafe-ai/sdk must not be installed under --omit=optional',
     );
+    await assertDisposableLibReferences(join(directory, 'node_modules', '@tontoko', 'jev-browser', 'dist'));
     await writeFile(
       join(directory, 'tsconfig.json'),
       JSON.stringify({
@@ -161,7 +185,7 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
           target: 'ES2022',
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
-          lib: ['ES2022', 'DOM', 'DOM.Iterable', 'ESNext.Disposable'],
+          lib: ['ES2022', 'DOM', 'DOM.Iterable'],
           strict: true,
           noUncheckedIndexedAccess: true,
           skipLibCheck: false,
