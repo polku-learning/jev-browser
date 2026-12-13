@@ -11,6 +11,7 @@ import path from 'node:path';
 import {
   checkCommandContracts,
   checkDomBundlePurity,
+  checkDomRuntimeIsolation,
   checkLayerBoundaries,
   checkPackageFilesPolicy,
   checkRedactionWiring,
@@ -170,6 +171,30 @@ await check('dom-bundle-purity', () => {
   assert.ok(
     checkDomBundlePurity(orchestrationLeak).length > 0,
     'mutation check: dom-bundle-purity must catch transitive orchestration imports',
+  );
+});
+
+await check('dom-runtime-isolation', () => {
+  const filesWithSources = srcFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, file), 'utf8')]);
+  assert.deepEqual(checkDomRuntimeIsolation(filesWithSources), []);
+
+  const syntheticCases = [
+    ['globalThis.__jevDomV1 write', ['src/observation.ts', 'const fn = () => { globalThis.__jevDomV1 = JevDOM; };']],
+    ['globalThis[__jevDomV1] read', ['src/observation.ts', "const key = '__jevDomV1'; export const x = globalThis[key];"]],
+    ['window.JevDOM assignment', ['src/dom-runtime.ts', 'export const s = "window.JevDOM = JevDOM;";']],
+    ['globalThis[JevDOM] access', ['src/dom-runtime.ts', "export const s = \"globalThis['JevDOM']\";"]],
+    ['Object.defineProperty global', ['src/dom-runtime.ts', "export const s = \"Object.defineProperty(globalThis, 'JevDOM', { value: JevDOM })\";"]],
+  ];
+  for (const [label, entry] of syntheticCases) {
+    assert.ok(
+      checkDomRuntimeIsolation([entry]).length > 0,
+      `mutation check (${label}): dom-runtime-isolation must reject synthetic global JevDOM attachment`,
+    );
+  }
+  assert.deepEqual(
+    checkDomRuntimeIsolation([['src/dom-runtime.ts', 'const init = `${source()}\\nreturn Object.freeze(JevDOM);`;']]),
+    [],
+    'dom-runtime-isolation must allow function-scoped Object.freeze(JevDOM) handle return',
   );
 });
 
