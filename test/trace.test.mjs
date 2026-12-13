@@ -36,9 +36,10 @@ function makeSinglePageHtml() {
 </html>`;
 }
 
-function makeCollaborativeServer() {
+function makeCollaborativeServer({ getMessagesDelayMs: initialDelayMs = 0 } = {}) {
   let messages = [];
   let failWrites = false;
+  let getMessagesDelayMs = initialDelayMs;
 
   const pageHtml = actor => `<!doctype html>
 <html>
@@ -52,9 +53,12 @@ function makeCollaborativeServer() {
     <button id="post" type="button">Post</button>
     <button id="refresh" type="button">Refresh</button>
     <script>
+      let loadSeq = 0;
       async function load() {
+        const seq = ++loadSeq;
         const res = await fetch('/api/messages');
         const data = await res.json();
+        if (seq !== loadSeq) return;
         document.getElementById('count').textContent = String(data.messages.length);
         const list = document.getElementById('messages');
         list.innerHTML = '';
@@ -65,6 +69,7 @@ function makeCollaborativeServer() {
         }
       }
       document.getElementById('post').addEventListener('click', async () => {
+        document.getElementById('status').textContent = 'posting';
         const text = document.getElementById('draft').value;
         try {
           const res = await fetch('/api/messages', {
@@ -77,8 +82,8 @@ function makeCollaborativeServer() {
             return;
           }
           document.getElementById('draft').value = '';
-          document.getElementById('status').textContent = 'posted';
           await load();
+          document.getElementById('status').textContent = 'posted';
         } catch {
           document.getElementById('status').textContent = 'network-error';
         }
@@ -93,12 +98,16 @@ function makeCollaborativeServer() {
     reset() {
       messages = [];
       failWrites = false;
+      getMessagesDelayMs = initialDelayMs;
     },
     setFailWrites(value) {
       failWrites = value;
     },
     getFailWrites() {
       return failWrites;
+    },
+    setGetMessagesDelayMs(value) {
+      getMessagesDelayMs = value;
     },
     handler(req, res) {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -109,8 +118,17 @@ function makeCollaborativeServer() {
         return;
       }
       if (url.pathname === '/api/messages' && req.method === 'GET') {
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ messages }));
+        const payload = JSON.stringify({ messages });
+        const send = () => {
+          if (res.destroyed || res.writableEnded) return;
+          res.setHeader('content-type', 'application/json');
+          res.end(payload);
+        };
+        if (getMessagesDelayMs > 0) {
+          setTimeout(send, getMessagesDelayMs).unref();
+        } else {
+          send();
+        }
         return;
       }
       if (url.pathname === '/api/messages' && req.method === 'POST') {
@@ -244,11 +262,12 @@ describe('@tontoko/jev-browser/trace offline local browser replay', () => {
         ],
       });
 
-      const observeBoard = async ({ page }) => {
-        const count = Number(await page.locator('#count').textContent());
-        const items = await page.locator('#messages li').allTextContents();
-        return items.length > 0 ? { count, last: items[items.length - 1] } : { count };
-      };
+      const observeBoard = async ({ page }) =>
+        page.evaluate(() => {
+          const count = Number(document.getElementById('count')?.textContent ?? '0');
+          const items = Array.from(document.querySelectorAll('#messages li'), li => li.textContent ?? '');
+          return items.length > 0 ? { count, last: items[items.length - 1] } : { count };
+        });
 
       const actions = {
         post: async ({ page, step }) => {
@@ -302,6 +321,31 @@ describe('@tontoko/jev-browser/trace offline local browser replay', () => {
 
       assert.equal(resolverResult.ok, true, resolverResult.ok ? '' : resolverResult.formattedFailure);
       assert.ok(resolvedActors.includes('alice') && resolvedActors.includes('bob'));
+
+      // Run 3: delayed GET /api/messages reload + repeated posts by the same actor
+      collab.reset();
+      collab.setGetMessagesDelayMs(50);
+      const delayedTrace = parseTrace({
+        init: { count: 0 },
+        steps: [
+          { action: 'post', kind: 'action', actor: 'alice', param: { text: 'first' }, state: { count: 1, last: 'alice:first' } },
+          { action: 'post', kind: 'action', actor: 'alice', param: { text: 'second' }, state: { count: 2, last: 'alice:second' } },
+          { action: 'refresh', kind: 'action', actor: 'bob', state: { count: 2, last: 'alice:second' } },
+          { action: 'post', kind: 'action', actor: 'bob', param: { text: 'reply' }, state: { count: 3, last: 'bob:reply' } },
+        ],
+      });
+      const delayedResult = await replayTrace(delayedTrace, {
+        actors: { alice, bob },
+        defaultActor: 'alice',
+        setup: async ({ actors }) => {
+          await actors.alice.native({ command: 'navigate', url: `${site.url}/board?actor=alice` });
+          await actors.bob.native({ command: 'navigate', url: `${site.url}/board?actor=bob` });
+        },
+        actions,
+        observe: observeBoard,
+      });
+
+      assert.equal(delayedResult.ok, true, delayedResult.ok ? '' : delayedResult.formattedFailure);
     } finally {
       await alice?.close();
       await bob?.close();
