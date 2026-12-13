@@ -137,6 +137,30 @@ export function checkRedactionWiring(importGraph, requiredCallers = REDACTION_RE
   return violations;
 }
 
+export function checkNodeEntrypointRuntimeWiring(importGraph, exportsMap) {
+  const violations = [];
+  if (!exportsMap || typeof exportsMap !== 'object') {
+    return ['package.json#exports must be an object'];
+  }
+  for (const [subpath, target] of Object.entries(exportsMap)) {
+    if (subpath === './workers') continue;
+    const importPath = typeof target === 'string' ? target : target?.import;
+    if (typeof importPath !== 'string') continue;
+    const normalized = importPath.replace(/^\.\//, '');
+    const match = /^dist\/(.+)\.js$/.exec(normalized);
+    if (!match) continue;
+    const srcEntry = `src/${match[1]}.ts`;
+    if (srcEntry === 'src/workers.ts') continue;
+    const closure = transitiveClosure(importGraph.runtime, srcEntry);
+    if (closure.has('src/browser.ts') && !closure.has('src/browser/node-runtime.ts')) {
+      violations.push(
+        `${subpath} (${srcEntry}) transitively reaches src/browser.ts without src/browser/node-runtime.ts`,
+      );
+    }
+  }
+  return violations;
+}
+
 export function checkPackageFilesPolicy(files) {
   const violations = [];
   if (!Array.isArray(files) || files.length === 0) {

@@ -12,6 +12,7 @@ import {
   checkCommandContracts,
   checkDomBundlePurity,
   checkLayerBoundaries,
+  checkNodeEntrypointRuntimeWiring,
   checkPackageFilesPolicy,
   checkRedactionWiring,
   checkWorkersBoundary,
@@ -225,6 +226,44 @@ await check('trace-isolation', () => {
       assert.equal(/^(?:@playwright\/test|playwright\/test)(?:\/|$)/.test(dep), false, `${file} must never import ${dep}`);
     }
   }
+});
+
+await check('node-entrypoint-runtime-wiring', () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.deepEqual(checkNodeEntrypointRuntimeWiring(graph, pkg.exports), []);
+
+  const missingRuntime = buildImportGraph(
+    ['src/trace.ts', 'src/replay/actor-pool.ts', 'src/browser.ts'],
+    file => {
+      if (file === 'src/trace.ts') return "export { ActorSessionPool } from './replay/actor-pool.js';";
+      if (file === 'src/replay/actor-pool.ts') return "import { JevBrowser } from '../browser.js'; export const ActorSessionPool = JevBrowser;";
+      return 'export class JevBrowser {}';
+    },
+  );
+  assert.ok(
+    checkNodeEntrypointRuntimeWiring(missingRuntime, { './trace': { import: './dist/trace.js' } }).length > 0,
+    'mutation check: node-entrypoint-runtime-wiring must reject non-Workers export reaching src/browser.ts without src/browser/node-runtime.ts',
+  );
+
+  const workersExempt = buildImportGraph(['src/workers.ts', 'src/browser.ts'], file =>
+    file === 'src/workers.ts' ? "import { JevBrowser } from './browser.js'; export const w = JevBrowser;" : 'export class JevBrowser {}',
+  );
+  assert.deepEqual(
+    checkNodeEntrypointRuntimeWiring(workersExempt, { './workers': { import: './dist/workers.js' } }),
+    [],
+    'node-entrypoint-runtime-wiring must exempt ./workers',
+  );
+
+  const typeOnlySubpath = buildImportGraph(['src/mcp.ts', 'src/browser.ts'], file =>
+    file === 'src/mcp.ts'
+      ? "import type { JevBrowser } from './browser.js'; export type B = JevBrowser;"
+      : 'export class JevBrowser {}',
+  );
+  assert.deepEqual(
+    checkNodeEntrypointRuntimeWiring(typeOnlySubpath, { './mcp': { import: './dist/mcp.js' } }),
+    [],
+    'node-entrypoint-runtime-wiring must allow borrowed-core subpaths with type-only browser imports',
+  );
 });
 
 await check('redaction-wiring', () => {
