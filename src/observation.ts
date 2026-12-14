@@ -1,54 +1,10 @@
-import { domSource } from './dom-source.js';
-import { getNodeRuntime } from './browser/runtime-adapters.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ElementHandle, JSHandle, Page, Frame, Locator } from 'playwright-core';
 import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty } from './types.js';
 import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
 import type * as DOM from './dom.js';
-
-let bundle: string | undefined;
-/**
- * A page function built from source text, with the arguments of the Function constructor (params..., body) but without compiling it here:
- * Playwright sends `String(fn)` to the page, so only the page evaluates the text. Cloudflare Workers forbid `new Function`.
- */
-function pageFunction<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
-  const body = parts.pop() ?? '', text = `function (${parts.join(', ')}) {\n${body}\n}`;
-  const fn = () => { throw new Error('A page function only runs in the page.'); };
-  Object.defineProperty(fn, 'toString', { value: () => text });
-  return fn;
-}
-const source = () => {
-  if (bundle !== undefined) return bundle;
-  const resolved = domSource ?? getNodeRuntime()?.readDomBundleFallback();
-  if (resolved === undefined) {
-    throw new BrowserError('CONFIG', 'DOM bundle source is unavailable. Run npm run build.');
-  }
-  bundle = resolved;
-  return bundle;
-};
-const DOM_GLOBAL_KEY = '__jevDomV1';
-const installedFrames = new WeakMap<Frame, string>();
-/** Inject the JevDOM bundle into a frame's global scope once per document, avoiding repeated 46KB CDP transfers. */
-async function installDom(frame: Frame): Promise<void> {
-  const install = pageFunction(`${source()}; globalThis.${DOM_GLOBAL_KEY} = JevDOM;`);
-  await frame.evaluate(install);
-  try { installedFrames.set(frame, frame.url()); } catch { /* detached */ }
-}
-async function ensureDom(frame: Frame): Promise<void> {
-  const has = await frame.evaluate(key => Boolean((globalThis as Record<string, unknown>)[key]), DOM_GLOBAL_KEY).catch(() => false);
-  if (has) return;
-  await installDom(frame);
-}
-function domCallFast<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
-  const body = parts.pop() ?? '';
-  return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY};\n${body}`);
-}
-/** 1-RTT fast path: executes immediately if JevDOM is already cached in the frame, returning null sentinel only on first visit. */
-function domCallOrNull<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
-  const body = parts.pop() ?? '';
-  return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY}; if (!JevDOM) return null;\n${body}`);
-}
+import { withDomRuntime } from './dom-runtime.js';
 
 export function publicURL(value: string): string {
   return sanitizePublicUrl(value);
@@ -140,25 +96,25 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       if (recordRoots) owned.push(...recordRoots);
       const excluded = options.exclude?.length ? (await Promise.all(options.exclude.map(selector => frame.locator(`css=${selector}`).elementHandles()))).flat() as ElementHandle<Element>[] : undefined;
       if (excluded) owned.push(...excluded);
-      if (installedFrames.get(frame) !== frameURL) await ensureDom(frame);
-      const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
-      let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
-      let [observed, nodes, textNodes] = await Promise.all([
-        result.evaluate(r => r === null ? null : ({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
-        result.getProperty('nodes').catch(() => undefined),
-        options.semanticRefs ? result.getProperty('textNodes').catch(() => undefined) : Promise.resolve(undefined),
-      ]);
-      if (observed === null || !nodes) {
-        await Promise.allSettled([result.dispose(), nodes?.dispose(), textNodes?.dispose()]);
-        await installDom(frame);
-        result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
-        [observed, nodes, textNodes] = await Promise.all([
-          result.evaluate(r => ({ elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
-          result.getProperty('nodes'),
-          options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
-        ]);
-      }
+      const result = await withDomRuntime(
+        frame,
+        dom =>
+          dom.evaluateHandle(
+            (runtime, args) => runtime.observe(args.options, args.roots, args.recordRoots, args.excluded),
+            { options: frameOptions, roots, recordRoots, excluded },
+          ),
+        options.signal,
+      );
       owned.push(result);
+      const [observed, nodes, textNodes] = await Promise.all([
+        result.evaluate(r => ({
+          elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records,
+          recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey,
+          truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts,
+        })),
+        result.getProperty('nodes'),
+        options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
+      ]);
       owned.push(nodes);
       if (textNodes) owned.push(textNodes);
       const [properties, textProperties] = await Promise.all([
@@ -225,22 +181,28 @@ export async function validateScopeSyntax(page: Page, scope: string | undefined)
 }
 /** Execute the shipped shared observation predicate, never caller/model-generated code. */
 export async function waitForFrameProgress(frame: Frame, baseline: string, timeoutMs: number, signal: AbortSignal, roots?: ElementHandle<Element>[]): Promise<void> {
-  await ensureDom(frame);
-  const changed = domCallFast('args', `return !JevDOM || JevDOM.progressChanged(args.previous, args.roots);`) as (args: { previous: string; roots?: Element[] }) => boolean;
-  const handle = await frame.waitForFunction(changed,{ previous: baseline, roots },{polling:Math.min(100,Math.max(1,Math.floor(timeoutMs/4))),timeout:timeoutMs,signal});
-  await handle.dispose();
+  await withDomRuntime(
+    frame,
+    async dom => {
+      const handle = await frame.waitForFunction(
+        (args: { dom: typeof DOM; previous: string; roots?: Element[] }) => Boolean(args.dom.progressChanged(args.previous, args.roots)),
+        { dom, previous: baseline, roots },
+        { polling: Math.min(100, Math.max(1, Math.floor(timeoutMs / 4))), timeout: timeoutMs, signal },
+      );
+      await handle.dispose();
+    },
+    signal,
+  );
 }
 
 export async function verifyTarget(ref: ElementRef, signal?: AbortSignal): Promise<void> {
   let current: ReturnType<typeof DOM.describe>;
   try {
-    const describe = domCallOrNull('element', `return JevDOM.describe(element);`) as (element: Element) => ReturnType<typeof DOM.describe> | null;
-    let described = await ref.handle.evaluate(describe);
-    if (described === null) {
-      await installDom(ref.frame);
-      described = await ref.handle.evaluate(describe);
-    }
-    current = described!;
+    current = await withDomRuntime(
+      ref.frame,
+      dom => dom.evaluate((runtime, element) => runtime.describe(element), ref.handle),
+      signal,
+    );
   } catch (error) {
     signal?.throwIfAborted();
     throw new BrowserError('STALE_TARGET', 'The observed element is no longer available. Observe again.', { cause: error });
@@ -256,9 +218,13 @@ async function withinCapturedScope(page: Page, captured: Captured, ref: { frame:
   const boundary = [...captured.frames.values()].find(entry => entry.frame === ref.frame);
   if (!boundary || ref.frame.url() !== boundary.rawURL) return false;
   if (!boundary.roots) return true;
-  await ensureDom(ref.frame);
-  const inside = domCallFast('element', 'roots', `return element.isConnected && roots.every(root => root.isConnected) && JevDOM.withinSemanticRoots(element, roots);`) as (element: Element, roots: Element[]) => boolean;
-  return ref.handle.evaluate(inside, boundary.roots).catch(() => false);
+  const boundaryRoots = boundary.roots;
+  return withDomRuntime(ref.frame, dom =>
+    dom.evaluate(
+      (runtime, args) => args.element.isConnected && args.roots.every(root => root.isConnected) && runtime.withinSemanticRoots(args.element, args.roots),
+      { element: ref.handle, roots: boundaryRoots },
+    ),
+  ).catch(() => false);
 }
 /** Re-check observed-target authority after an await: Page, document, frame, scope and element identity. */
 export async function verifyCapturedTarget(page: Page, captured: Captured, ref: ElementRef, signal?: AbortSignal): Promise<void> {
@@ -296,22 +262,38 @@ export async function readbackIsCurrent(page: Page, captured: Captured, recordId
 /** Wait locally for an owned exact option, then capture that actual node and its control. */
 export async function captureComboboxChoice(page: Page, ref: ElementRef, value: string,
   limits: {maxElements:number;maxTexts:number}, operation: {signal:AbortSignal;timeoutMs:number}, anchor?: Captured): Promise<Captured> {
-  await ensureDom(ref.frame);
-  const ready = domCallFast('args', `return !JevDOM || !args.element.isConnected || JevDOM.matchingComboboxOptions(args.element,args.value).length > 0;`) as (args:{element:Element;value:string})=>boolean;
-  const args={element:ref.handle,value};let appeared=false;
+  let appeared=false;
   try {
-    const wait=await ref.frame.waitForFunction(ready,args,{timeout:operation.timeoutMs,signal:operation.signal,polling:Math.min(50,Math.max(1,Math.floor(operation.timeoutMs/4)))});
-    await wait.dispose();appeared=true;
+    await withDomRuntime(
+      ref.frame,
+      async dom => {
+        const wait=await ref.frame.waitForFunction(
+          (args:{dom:typeof DOM;element:Element;value:string})=>!args.element.isConnected||args.dom.matchingComboboxOptions(args.element,args.value).length>0,
+          {dom,element:ref.handle,value},
+          {timeout:operation.timeoutMs,signal:operation.signal,polling:Math.min(50,Math.max(1,Math.floor(operation.timeoutMs/4)))},
+        );
+        await wait.dispose();
+      },
+      operation.signal,
+    );
+    appeared=true;
   } catch {
     operation.signal.throwIfAborted();
   }
   // Judge the deadline on the page as it is when the budget expires, not on how many polls fit into it:
   // a slow runner must not report NO_MATCH for options that were already shown.
-  if(!appeared)appeared=await ref.frame.evaluate(ready,args).catch(()=>false);
+  if(!appeared)appeared=await withDomRuntime(
+    ref.frame,
+    dom=>dom.evaluate((runtime,args)=>!args.element.isConnected||runtime.matchingComboboxOptions(args.element,args.value).length>0,{element:ref.handle,value}),
+    operation.signal,
+  ).catch(()=>false);
   if(!appeared)throw new BrowserError('NO_MATCH','No enabled exact option appeared in the bound control\'s declared popup.');
   if(!await ref.handle.evaluate(el=>el.isConnected))throw new BrowserError('STALE_TARGET','The combobox was replaced while its options loaded.');
-  const matching=domCallFast('element',`return JevDOM.matchingComboboxOptions(element,${JSON.stringify(value)});`) as (element:Element)=>Element[];
-  const result=await ref.handle.evaluateHandle(matching);
+  const result=await withDomRuntime(
+    ref.frame,
+    dom=>dom.evaluateHandle((runtime,args)=>runtime.matchingComboboxOptions(args.element,args.value),{element:ref.handle,value}),
+    operation.signal,
+  );
   const properties=await result.getProperties();
   const handles=[...properties.values()];
   try {
@@ -335,15 +317,12 @@ export async function captureRegions(page:Page):Promise<RegionIndex>{
   const dispose=async()=>{await Promise.allSettled(owned.splice(0).map(handle=>handle.dispose()));refs.clear();};
   try{
     for(const [frameIndex,frame]of page.frames().entries()){
-      await ensureDom(frame);
-      const find=domCallFast(`return JevDOM.regionNodes();`) as ()=>Element[];
-      const result=await frame.evaluateHandle(find);owned.push(result);
+      const result=await withDomRuntime(frame,dom=>dom.evaluateHandle(runtime=>runtime.regionNodes()));owned.push(result);
       const props=await result.getProperties();owned.push(...props.values());
       for(const handle of props.values()){
         const element=handle.asElement() as ElementHandle<Element>|null;if(!element)continue;
         if(data.length>=64)throw new BrowserError('OBSERVATION_LIMIT','More than 64 semantic regions are present. A caller scope is required.');
-        const describe=domCallFast('element',`return JevDOM.regionDescription(element);`) as (element:Element)=>ReturnType<typeof DOM.describe>;
-        const described=await element.evaluate(describe),id=`region_${frameIndex}_${data.length}`;
+        const described=await withDomRuntime(frame,dom=>dom.evaluate((runtime,el)=>runtime.regionDescription(el),element)),id=`region_${frameIndex}_${data.length}`;
         const info={...described.info,id,frame:frameIndex};refs.set(id,{frame,handle:element,info,signature:described.signature});
         data.push({id,role:info.role,name:info.name,context:info.context,frame:frameIndex});
       }
@@ -354,9 +333,10 @@ export async function captureRegions(page:Page):Promise<RegionIndex>{
 export async function verifyOwnedOption(control:ElementRef,option:ElementRef):Promise<void>{
   await verifyTarget(control);
   if(control.frame!==option.frame)throw new BrowserError('STALE_TARGET','Option and its owner belong to different frames.');
-  await ensureDom(control.frame);
-  const check=domCallFast('element','option',`const matches=JevDOM.matchingComboboxOptions(element,${JSON.stringify(option.info.name)}); return matches.length===1&&matches[0]===option;`) as (element:Element,option:Element)=>boolean;
-  if(!await control.handle.evaluate(check,option.handle))throw new BrowserError('STALE_TARGET','The option no longer uniquely belongs to the observed combobox.');
+  const owned=await withDomRuntime(control.frame,dom=>
+    dom.evaluate((runtime,args)=>{const matches=runtime.matchingComboboxOptions(args.element,args.name);return matches.length===1&&matches[0]===args.option;},{element:control.handle,option:option.handle,name:option.info.name}),
+  );
+  if(!owned)throw new BrowserError('STALE_TARGET','The option no longer uniquely belongs to the observed combobox.');
 }
 
 /** Re-read the same observed source rather than a same-position replacement. */
@@ -373,9 +353,9 @@ export async function currentSemanticEvidence(page: Page, captured: Captured, ev
       return {...evidence};
     }
     if(!text)return;
-    await ensureDom(ref.frame);
-    const read = domCallFast('element','kind', `return JevDOM.readSemanticText(element,kind);`) as (element:Element,kind:DOM.SemanticTextKind)=>ReturnType<typeof DOM.readSemanticText>;
-    const value = await ref.handle.evaluate(read,text.kind);
+    const value = await withDomRuntime(ref.frame, dom =>
+      dom.evaluate((runtime, args) => runtime.readSemanticText(args.element, args.kind), { element: ref.handle, kind: text.kind }),
+    );
     return value ? {sourceId:evidence.sourceId,frame:evidence.frame,...value} : undefined;
   } catch { return; }
 }
@@ -400,9 +380,14 @@ export async function readLocatorEvidence(page:Page,locator:Locator,property:Sem
     if(!frame||page.url()!==rawURL)throw new BrowserError('STALE_TARGET','The semantic Locator page changed during observation.');
     const frameURL=frame.url();
     if(options.scope)roots.push(...await scopeHandles(frame,options.scope));
-    await ensureDom(frame);
-    const read=domCallFast('element','args',`return JevDOM.readLocatorValue(element,args);`) as (element:Element,args:{property:string;attribute?:string;roots?:Element[]})=>ReturnType<typeof DOM.readLocatorValue>;
-    const value=await handle.evaluate(read,{property,attribute,...(options.scope?{roots}:{})});
+    const value=await withDomRuntime(
+      frame,
+      dom=>dom.evaluate(
+        (runtime,args)=>runtime.readLocatorValue(args.element,args.read),
+        {element:handle,read:{property,attribute,...(options.scope?{roots}:{})}},
+      ),
+      options.signal,
+    );
     options.signal.throwIfAborted();
     if(value.error)throw new BrowserError(value.error as BrowserErrorCode,value.error==='INVALID_ARGUMENT'?'The Locator does not support the requested property.':'No visible semantic evidence is available within the caller scope.');
     const {error:_error,...evidence}=value;
@@ -415,8 +400,8 @@ export async function semanticWithinScope(ref:{frame:Frame;handle:ElementHandle<
   if(!scope)return true;
   const roots=await scopeHandles(ref.frame,scope);
   try{
-    await ensureDom(ref.frame);
-    const check=domCallFast('element','roots',`return element.isConnected && JevDOM.withinSemanticRoots(element,roots);`) as (element:Element,roots:Element[])=>boolean;
-    return await ref.handle.evaluate(check,roots);
+    return await withDomRuntime(ref.frame,dom=>
+      dom.evaluate((runtime,args)=>args.element.isConnected&&runtime.withinSemanticRoots(args.element,args.roots),{element:ref.handle,roots}),
+    );
   }finally{await Promise.allSettled(roots.map(root=>root.dispose()));}
 }

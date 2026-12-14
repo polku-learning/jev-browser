@@ -187,3 +187,23 @@ export function checkCommandContracts(schemas, descriptions) {
   }
   return violations;
 }
+
+const DOM_GLOBAL_KEY_RE = /__jevDomV1/;
+const DOM_GLOBAL_ACCESS_RE = /(?:globalThis|window|self|document)\s*(?:\.\s*JevDOM\b|\[\s*['"`]JevDOM['"`]\s*\])/;
+const DOM_GLOBAL_DEFINE_RE = /Object\.defineProperty\(\s*(?:globalThis|window|self|document)\s*,\s*['"`](?:__jevDomV1|JevDOM)['"`]/;
+
+export function checkDomRuntimeIsolation(filesWithSources) {
+  const violations = [];
+  for (const [file, source] of filesWithSources) {
+    if (DOM_GLOBAL_KEY_RE.test(source)) {
+      violations.push(`${file} must not reference main-world global __jevDomV1`);
+    }
+    if (DOM_GLOBAL_ACCESS_RE.test(source)) {
+      violations.push(`${file} must not attach or read JevDOM on globalThis/window/self/document`);
+    }
+    if (DOM_GLOBAL_DEFINE_RE.test(source)) {
+      violations.push(`${file} must not define JevDOM/__jevDomV1 on globalThis/window/self/document`);
+    }
+  }
+  return violations;
+}
