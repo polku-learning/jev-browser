@@ -98,11 +98,10 @@ try {
   await run(['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
     import { chromium } from 'playwright-core';
-    import { JevBrowser } from '@tontoko/jev-browser';
-    import { formatTraceFailure, parseTrace, replayTrace } from '@tontoko/jev-browser/trace';
+    import { ActorSessionPool, formatTraceFailure, parseTrace, replayTrace } from '@tontoko/jev-browser/trace';
     const browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
-    const core = new JevBrowser({ page });
+    const pool = new ActorSessionPool({ mode: 'single', page });
     try {
       await page.setContent('<h1 data-state="idle">0</h1><button id="inc">+1</button>');
       await page.locator('#inc').evaluate(btn => {
@@ -119,7 +118,7 @@ try {
         steps: [{ action: 'increment', kind: 'action', state: { count: 1, status: 'updated' } }],
       });
       const replay = await replayTrace(trace, {
-        browser: core,
+        actorPool: pool,
         actions: { increment: async ({ page: p }) => { await p.locator('#inc').click(); } },
         observe: async ({ page: p }) => ({
           count: Number(await p.locator('h1').textContent()),
@@ -128,7 +127,7 @@ try {
       });
       assert.equal(replay.ok, true, replay.ok ? '' : formatTraceFailure(replay.failure));
       assert.equal(replay.completedSteps.length, 1);
-    } finally { await core.close(); await browser.close(); }
+    } finally { await pool.close(); await browser.close(); }
   `], { cwd: directory, env });
   site = createServer((req, res) => { res.setHeader('content-type', 'text/html'); res.end(`<h1>Pending</h1><button onclick="document.querySelector('h1').textContent='Saved'">Save</button>`); });
   await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));

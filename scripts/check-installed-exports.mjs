@@ -79,6 +79,56 @@ export async function checkInstalledExports(pkgDir, consumerDir, env) {
     ]);
   }
 
+  // Verify ./trace in an isolated subprocess without importing the root entrypoint.
+  if (Object.hasOwn(exportsMap, './trace')) {
+    const traceSpecifier = toPackageSpecifier(packageName, './trace');
+    await runNode(consumerDir, offlineEnv, [
+      '--input-type=module',
+      '-e',
+      `
+        import assert from 'node:assert/strict';
+        import { mkdtemp, readFile, rm } from 'node:fs/promises';
+        import { tmpdir } from 'node:os';
+        import { join } from 'node:path';
+        import { chromium } from 'playwright-core';
+        const { ActorSessionPool } = await import(${JSON.stringify(traceSpecifier)});
+        assert.equal(typeof ActorSessionPool, 'function');
+        const tempDir = await mkdtemp(join(tmpdir(), 'jev-trace-export-'));
+        const browser = await chromium.launch({ headless: true });
+        let pool;
+        try {
+          const page = await browser.newPage();
+          await page.setContent('<h1>Isolated Trace Export</h1>');
+          pool = new ActorSessionPool({
+            mode: 'single',
+            page,
+            browserOptions: {
+              decisionCacheFile: join(tempDir, 'decisions.json'),
+              outputDir: join(tempDir, 'artifacts'),
+              engine: {
+                async decide() {
+                  return { answers: {}, model: 'deterministic-trace-export-test' };
+                },
+              },
+            },
+          });
+          const session = await pool.acquire();
+          const shot = await session.browser.native({
+            command: 'take_screenshot',
+            filename: 'trace-export.png',
+          });
+          assert.equal(typeof shot.path, 'string', 'take_screenshot with filename must return a written file path');
+          const bytes = await readFile(shot.path);
+          assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
+        } finally {
+          await pool?.close();
+          await browser.close();
+          await rm(tempDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+        }
+      `,
+    ]);
+  }
+
   // Dynamically import every declared subpath export and exercise ./mcp offline.
   await runNode(consumerDir, offlineEnv, [
     '--input-type=module',

@@ -1,3 +1,6 @@
+import { installNodeRuntime } from './browser/node-runtime.js';
+installNodeRuntime();
+
 export {
   DEFAULT_MAX_TRACE_STEPS,
   faultLookupKey,
