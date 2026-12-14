@@ -1,33 +1,10 @@
 // Bundled once for evaluation in a frame. It contains no model-generated code.
-import { computeAccessibleName, getRole, isInaccessible } from 'dom-accessibility-api';
+import { computeAccessibleName, getRole } from 'dom-accessibility-api';
+import { controlVisible, normalizeText as normalize, visible, visibleText } from './dom-visibility.js';
 
-const normalize = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
-function inert(el: Element): boolean {
-  if (el.closest('[inert]')) return true;
-  const root = el.getRootNode();
-  return root instanceof ShadowRoot && inert(root.host);
-}
-const visible = (el: Element) => !inert(el) && !isInaccessible(el) && el.getClientRects().length > 0;
 const editableHost = (el: Element) => el instanceof HTMLElement && el.isContentEditable && !(el.parentElement instanceof HTMLElement && el.parentElement.isContentEditable);
-/** Editable content and native option labels are values, not surrounding context. */
-const valueHost = (el: Element) => ['SELECT','DATALIST','OPTION','OPTGROUP','TEXTAREA','INPUT'].includes(el.tagName) || el instanceof HTMLElement && el.isContentEditable;
-const valueHostSelector = 'select,datalist,option,textarea,input,[contenteditable]:not([contenteditable="false"])';
 /** Displayed text of a context group without the text of form controls or editors inside it. */
-function contextText(el: Element | null | undefined): string {
-  if (!(el instanceof HTMLElement) || valueHost(el)) return '';
-  if (!el.querySelector(valueHostSelector)) return el.innerText ?? '';
-  const parts: string[] = [], ownTextVisible = getComputedStyle(el).visibility === 'visible';
-  for (const node of el.childNodes) {
-    if (node.nodeType === Node.TEXT_NODE) { if (ownTextVisible) parts.push(node.textContent ?? ''); continue; }
-    if (!(node instanceof HTMLElement)) continue;
-    const style = getComputedStyle(node);
-    if (style.display === 'none') continue;
-    // Inline children join without a separator, like innerText; block children are separated.
-    const text = contextText(node);
-    parts.push(style.display.startsWith('inline') ? text : ` ${text} `);
-  }
-  return parts.join('');
-}
+const contextText = (el: Element | null | undefined): string => visibleText(el, { excludeValueHosts: true });
 function context(el: Element): string {
   const definition = el.closest('dd');
   const term = definition?.previousElementSibling;
@@ -83,7 +60,7 @@ export function describe(el: Element) {
   const signature = JSON.stringify([info.role, info.name, info.context, info.tag, info.inputType, info.fieldName, info.formName, info.controls, info.listboxId,
     el instanceof HTMLAnchorElement ? el.href : el.getAttribute('href'), el.getAttribute('formaction'), (el as HTMLButtonElement).form?.action,
     info.multiple, info.options?.map(o => [o.label, o.value, o.disabled, ...(info.multiple ? [o.selected] : [])]), info.disabled, info.readOnly, info.fillable]);
-  return { info, signature, connected: el.isConnected, visible: visible(el) };
+  return { info, signature, connected: el.isConnected, visible: controlVisible(el) };
 }
 const maxTextLength = 700;
 /** Longer displayed text is kept as a shortened source rather than dropped; it never splits a surrogate pair. */
@@ -94,7 +71,7 @@ function observedText(el: Element, role: string): string | undefined {
   const hasOwnText = Array.from(el.childNodes).some(n => n.nodeType === Node.TEXT_NODE && normalize(n.textContent));
   const semanticText = ['heading','cell','rowheader','columnheader','definition','term','status','alert'].includes(role) || ['P','DD','DT','TD','TH','OUTPUT'].includes(el.tagName);
   if (!hasOwnText && !semanticText) return;
-  const text = (el as HTMLElement).innerText ?? el.textContent ?? '';
+  const text = visibleText(el);
   if (text.trim() && !el.querySelector('input,textarea,select,[contenteditable="true"]')) return text;
 }
 
@@ -133,13 +110,15 @@ export function progressChanged(previous?: string, scopedRoots?: Element[]): str
     visited.add(el);
     if (++scanned > 6000) break;
     if (el.shadowRoot) roots.push(el.shadowRoot);
-    if (!visible(el)) continue;
-    const evidence = observedText(el,getRole(el) ?? '');
+    const isVisible = visible(el);
+    const isControl = isVisible || controlVisible(el);
+    if (!isControl) continue;
+    const evidence = isVisible ? observedText(el,getRole(el) ?? '') : undefined;
     if (evidence !== undefined) parts.push(['evidence',shortened(evidence)]);
     if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
-      parts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
-    else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
-      parts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+      parts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : visibleText(el)]);
+    else if (isVisible && el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
+      parts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),visibleText(el).slice(0,1000)]);
   }
   const key=JSON.stringify(parts);
   if (previous !== undefined) {
@@ -174,26 +153,29 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
       visited.add(el);
       if (++scanned > 6000) { truncatedElements = true; truncatedTexts = true; break; }
       if (el.shadowRoot) roots.push(el.shadowRoot);
-      if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK'].includes(el.tagName) || !visible(el)) continue;
+      if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK'].includes(el.tagName)) continue;
+      const isVisible = visible(el);
+      const isControl = isVisible || controlVisible(el);
+      if (!isControl) continue;
       const role = getRole(el) ?? '';
       if (actionableRoles.has(role) || isFillable(el)) {
         if (nodes.length >= options.maxElements) truncatedElements = true;
         else { nodes.push(el); elements.push(describe(el)); }
       }
       // Eligibility is shared with progress waits; retain original displayed text.
-      const text = observedText(el,role);
+      const text = isVisible ? observedText(el,role) : undefined;
       if (singlePassChange) {
         if (text !== undefined) changeParts.push(['evidence', shortened(text)]);
         if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
-          changeParts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
-        else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
-          changeParts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+          changeParts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : visibleText(el)]);
+        else if (isVisible && el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
+          changeParts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),visibleText(el).slice(0,1000)]);
       }
       if (text !== undefined) {
         if (displayed >= options.maxTexts) truncatedTexts = true;
         else { displayed++; textKinds.push('text'); textNodes.push(el); texts.push({ text: shortened(text), context: context(el), role, ...(text.length > maxTextLength ? { truncated: true } : {}) }); }
       }
-      if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) {
+      if (isVisible && el instanceof HTMLAnchorElement && el.hasAttribute('href')) {
         if (hrefs >= maxHrefs) truncatedTexts = true;
         else { hrefs++; textKinds.push('href'); textNodes.push(el); texts.push({ text: el.href, context: `${computeAccessibleName(el)} ${context(el)}`, role: 'link', attribute: 'href' }); }
       }
@@ -240,31 +222,40 @@ export function regionNodes(): Element[] {
 }
 export function regionDescription(element:Element){
   const d=describe(element);
-  return {...d,info:{...d.info,role:d.info.role||element.tagName.toLowerCase(),name:d.info.name||normalize(element.querySelector('h1,h2,h3,legend')?.textContent)}};
+  const heading=element.querySelector('h1,h2,h3,legend');
+  return {...d,info:{...d.info,role:d.info.role||element.tagName.toLowerCase(),name:d.info.name||(heading&&visible(heading)?visibleText(heading):'')}};
 }
 
 /** Re-read only a selected semantic source. No selectors or code from the model. */
 export function readSemanticText(el: Element, kind: SemanticTextKind) {
-  if (!el.isConnected || !visible(el)) return null;
+  if (!el.isConnected) return null;
   const role = getRole(el) ?? '';
+  if (kind === 'checked') {
+    if(!controlVisible(el)||!['checkbox','radio','switch'].includes(role))return null;
+    const d=describe(el);
+    return {text:d.info.name,context:d.info.context,role,...(typeof d.info.checked==='boolean'?{value:d.info.checked}:{})};
+  }
+  if (!visible(el)) return null;
   if (kind === 'href') {
     if (!(el instanceof HTMLAnchorElement) || !el.hasAttribute('href')) return null;
     return {text:el.href,context:`${computeAccessibleName(el)} ${context(el)}`,role:'link',attribute:'href'};
   }
-  if (kind === 'checked') {
-    if(!['checkbox','radio','switch'].includes(role))return null;
-    const d=describe(el);
-    return {text:d.info.name,context:d.info.context,role,...(typeof d.info.checked==='boolean'?{value:d.info.checked}:{})};
-  }
-  return {text:(el as HTMLElement).innerText ?? el.textContent ?? '',context:context(el),role};
+  const text=visibleText(el);
+  if (!text.trim()) return null;
+  return {text,context:context(el),role};
 }
 
 /** Read a caller-selected property without changing the element. */
 export function readLocatorValue(el: Element, args: {property:string;attribute?:string;roots?:Element[]}) {
-  if (!el.isConnected || !visible(el)) return {error:'SEMANTIC_NO_MATCH'};
+  const allowed=args.property==='checked'?controlVisible(el):visible(el);
+  if (!el.isConnected || !allowed) return {error:'SEMANTIC_NO_MATCH'};
   if (args.roots && !withinSemanticRoots(el,args.roots))return {error:'SEMANTIC_NO_MATCH'};
   const role=getRole(el)??el.tagName.toLowerCase(),group=context(el);
-  if(args.property==='text')return {text:(el as HTMLElement).innerText??el.textContent??'',context:group,role};
+  if(args.property==='text'){
+    const text=visibleText(el);
+    if(!text.trim())return {error:'SEMANTIC_NO_MATCH'};
+    return {text,context:group,role};
+  }
   if(args.property==='value'){
     if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||el instanceof HTMLSelectElement&&el.multiple)return {error:'INVALID_ARGUMENT'};
     return {text:el.value,value:el.value,context:group,role,attribute:'value'};
