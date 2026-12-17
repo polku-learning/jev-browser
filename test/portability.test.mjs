@@ -1,10 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JevBrowser } from '../dist/index.js';
 import { parseCLI } from '../dist/cli-options.js';
 import { inputBindings } from '../dist/actions.js';
+import { isUpstreamPlaywrightDiagnostic } from '../scripts/check-installed-types.mjs';
 
 test('browser environment setting is available consistently to CLI and SDK launch', () => {
  const old = process.env.JEV_BROWSER; process.env.JEV_BROWSER = 'firefox';
@@ -37,4 +41,82 @@ test('idle time between JSONL commands does not consume the next command timeout
  });
  const lines = result.stdout.trim().split('\n').map(JSON.parse);
  assert.equal(result.code, 0, result.stdout + result.stderr); assert.equal(lines.length, 2); assert.ok(lines.every(l => l.ok));
+});
+
+test('installed typecheck diagnostic filter resolves canonical playwright-core paths across aliased directories', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'jev-diag-filter-')));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
+  const realDir = join(base, 'runneradmin', 'consumer');
+  const aliasDir = join(base, 'RUNNER~1', 'consumer');
+  const pwTypes = join(realDir, 'node_modules', 'playwright-core', 'types');
+  const pkgDist = join(realDir, 'node_modules', '@tontoko', 'jev-browser', 'dist');
+  const siblingDir = join(realDir, 'node_modules', 'playwright-core-extra');
+  await mkdir(pwTypes, { recursive: true });
+  await mkdir(pkgDist, { recursive: true });
+  await mkdir(siblingDir, { recursive: true });
+  await mkdir(join(base, 'RUNNER~1'), { recursive: true });
+  await symlink(realDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+  const structsDts = join(pwTypes, 'structs.d.ts');
+  await writeFile(structsDts, 'export type SmartHandle<T> = T;\n');
+  await writeFile(join(pkgDist, 'observation.d.ts'), 'export {};\n');
+  await writeFile(join(siblingDir, 'index.d.ts'), 'export {};\n');
+  await writeFile(join(realDir, 'consumer.ts'), 'export {};\n');
+  const pwRoot = await realpath(join(aliasDir, 'node_modules', 'playwright-core'));
+
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      "node_modules/playwright-core/types/structs.d.ts(50,43): error TS2304: Cannot find name 'Node'.",
+      aliasDir,
+      pwRoot,
+    ),
+    true,
+  );
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      "../../runneradmin/consumer/node_modules/playwright-core/types/structs.d.ts(50,43): error TS2304: Cannot find name 'Node'.",
+      aliasDir,
+      pwRoot,
+    ),
+    true,
+  );
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      `${structsDts}(50,43): error TS2304: Cannot find name 'Node'.`,
+      aliasDir,
+      pwRoot,
+    ),
+    true,
+  );
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      "node_modules/@tontoko/jev-browser/dist/observation.d.ts(10,5): error TS2304: Cannot find name 'Element'.",
+      aliasDir,
+      pwRoot,
+    ),
+    false,
+  );
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      "node_modules/playwright-core-extra/index.d.ts(1,1): error TS2304: Cannot find name 'Element'.",
+      aliasDir,
+      pwRoot,
+    ),
+    false,
+  );
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      "consumer.ts(1,1): error TS2304: Cannot find name 'Element'.",
+      aliasDir,
+      pwRoot,
+    ),
+    false,
+  );
+  assert.equal(
+    await isUpstreamPlaywrightDiagnostic(
+      'error TS5023: Unknown compiler option.',
+      aliasDir,
+      pwRoot,
+    ),
+    false,
+  );
 });

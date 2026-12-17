@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -41,6 +41,17 @@ async function run(directory, baseEnv, args) {
   return result;
 }
 
+const DIAGNOSTIC_LINE_RE = /^(.+?)\(\d+,\d+\):\s+error TS\d+:/;
+
+export async function isUpstreamPlaywrightDiagnostic(line, directory, playwrightCoreRoot) {
+  const match = DIAGNOSTIC_LINE_RE.exec(line);
+  if (!match) return false;
+  const resolved = resolve(directory, match[1]);
+  const canonical = await realpath(resolved).catch(() => resolved);
+  const rel = relative(playwrightCoreRoot, canonical);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
 async function runAllowingUpstreamPlaywright(directory, baseEnv, tsconfigFile) {
   const result = await exec(directory, baseEnv, [tscBin, '--project', tsconfigFile, '--pretty', 'false']);
   if (result.code === 0) return { ignoredPlaywrightDiagnostics: 0 };
@@ -52,9 +63,13 @@ async function runAllowingUpstreamPlaywright(directory, baseEnv, tsconfigFile) {
   if (diagnostics.length === 0) {
     throw new Error(`Installed typecheck (${tsconfigFile}) failed (${result.code})\n${result.stdout}\n${result.stderr}`);
   }
-  const disallowed = diagnostics.filter(
-    line => !line.replaceAll('\\', '/').startsWith('node_modules/playwright-core/'),
-  );
+  const playwrightCoreRoot = await realpath(join(directory, 'node_modules', 'playwright-core'));
+  const disallowed = [];
+  for (const line of diagnostics) {
+    if (!(await isUpstreamPlaywrightDiagnostic(line, directory, playwrightCoreRoot))) {
+      disallowed.push(line);
+    }
+  }
   if (disallowed.length > 0) {
     throw new Error(
       `Installed typecheck (${tsconfigFile}) reported diagnostics outside playwright-core:\n${disallowed.join('\n')}`,
@@ -238,7 +253,7 @@ export function exerciseWorkersEntrypoint(binding: unknown, page: unknown, judge
 `;
 
 export async function checkInstalledTypes(npm, tarball, baseEnv) {
-  const directory = await mkdtemp(join(tmpdir(), 'jev-types-consumer-'));
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'jev-types-consumer-')));
   try {
     await writeFile(join(directory, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
     await run(directory, baseEnv, [
