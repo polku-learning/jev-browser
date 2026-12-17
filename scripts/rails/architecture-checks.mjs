@@ -1,5 +1,5 @@
 import { builtinModules } from 'node:module';
-import { transitiveClosure } from './source-scanner.mjs';
+import { findTopLevelAwaits, transitiveClosure } from './source-scanner.mjs';
 
 export const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
@@ -183,6 +183,75 @@ export function checkCommandContracts(schemas, descriptions) {
     }
     if (typeof schemas[name]?.safeParse !== 'function') {
       violations.push(`invalid zod schema for ${name}`);
+    }
+  }
+  return violations;
+}
+
+export function checkExportedSubpathConditions(exportsMap, fileExists) {
+  const violations = [];
+  if (!exportsMap || typeof exportsMap !== 'object' || Array.isArray(exportsMap)) {
+    return ['package.json#exports must be an object'];
+  }
+  const entries = Object.entries(exportsMap);
+  if (entries.length === 0) {
+    return ['package.json#exports must declare at least one subpath'];
+  }
+  for (const [subpath, target] of entries) {
+    if (!target || typeof target !== 'object' || Array.isArray(target)) {
+      violations.push(`export ${subpath} must be a condition map with types, import, and default`);
+      continue;
+    }
+    const keys = Object.keys(target);
+    if (keys[0] !== 'types') {
+      violations.push(`export ${subpath} must list "types" first (found ${keys[0] ?? '<empty>'})`);
+    }
+    if (typeof target.types !== 'string' || target.types.length === 0) {
+      violations.push(`export ${subpath} is missing a string "types" target`);
+    } else if (!fileExists(target.types)) {
+      violations.push(`missing dist types for ${subpath}: ${target.types}`);
+    }
+    if (typeof target.import !== 'string' || target.import.length === 0) {
+      violations.push(`export ${subpath} is missing a string "import" target`);
+    } else if (!fileExists(target.import)) {
+      violations.push(`missing dist export for ${subpath}: ${target.import}`);
+    }
+    if (typeof target.default !== 'string' || target.default.length === 0) {
+      violations.push(`export ${subpath} is missing a string "default" target for CommonJS require(esm)`);
+    } else {
+      if (keys.indexOf('import') !== -1 && keys.indexOf('default') < keys.indexOf('import')) {
+        violations.push(`export ${subpath} must list "import" before "default"`);
+      }
+      if (typeof target.import === 'string' && target.default !== target.import) {
+        violations.push(`export ${subpath} "default" (${target.default}) must match "import" (${target.import})`);
+      }
+      if (!fileExists(target.default)) {
+        violations.push(`missing dist default export for ${subpath}: ${target.default}`);
+      }
+    }
+  }
+  return violations;
+}
+
+export function checkExportedSyncGraphs(importGraph, entryFiles, readFile) {
+  const violations = [];
+  const checkedModules = new Map();
+  for (const entry of entryFiles) {
+    if (!importGraph.staticRuntime.has(entry)) {
+      violations.push(`exported entry ${entry} is missing from source import graph`);
+      continue;
+    }
+    const closure = transitiveClosure(importGraph.staticRuntime, entry);
+    for (const mod of closure) {
+      if (!importGraph.staticRuntime.has(mod)) continue;
+      let hits = checkedModules.get(mod);
+      if (hits === undefined) {
+        hits = findTopLevelAwaits(mod, readFile(mod));
+        checkedModules.set(mod, hits);
+      }
+      for (const hit of hits) {
+        violations.push(`${entry} reaches top-level ${hit.kind} at ${hit.file}:${hit.line}`);
+      }
     }
   }
   return violations;

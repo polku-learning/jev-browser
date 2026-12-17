@@ -107,6 +107,45 @@ function isCreateRequireCall(node) {
   return memberPropertyName(callee) === 'createRequire';
 }
 
+const NON_TOP_LEVEL_SCOPES = new Set([
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ArrowFunctionExpression',
+  'StaticBlock',
+]);
+
+export function findTopLevelAwaits(file, source) {
+  const parsed = parseSource(file, source);
+  const lineStarts = buildLineStarts(source);
+  const hits = [];
+
+  const visit = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (typeof node.type === 'string') {
+      if (NON_TOP_LEVEL_SCOPES.has(node.type)) return;
+      if (node.type === 'AwaitExpression') {
+        hits.push({ file, line: lineNumberAt(lineStarts, node.start), kind: 'await' });
+      } else if (node.type === 'ForOfStatement' && node.await === true) {
+        hits.push({ file, line: lineNumberAt(lineStarts, node.start), kind: 'for-await' });
+      } else if (node.type === 'VariableDeclaration' && node.kind === 'await using') {
+        hits.push({ file, line: lineNumberAt(lineStarts, node.start), kind: 'await-using' });
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'type' || key === 'start' || key === 'end') continue;
+      const child = node[key];
+      if (child && typeof child === 'object') visit(child);
+    }
+  };
+
+  visit(parsed.program);
+  return hits;
+}
+
 export function findLintSuppressions(file, source) {
   const parsed = parseSource(file, source);
   const lineStarts = buildLineStarts(source);

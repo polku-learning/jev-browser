@@ -19,7 +19,11 @@ test('the DOM bundle is embedded as a module equal to dist/dom.bundle.cjs', asyn
 });
 
 test('./workers is exported and bundles for workerd without playwright-core or code generation', async () => {
-  assert.deepEqual(pkg.exports['./workers'], { types: './dist/workers.d.ts', import: './dist/workers.js' });
+  assert.deepEqual(pkg.exports['./workers'], {
+    types: './dist/workers.d.ts',
+    import: './dist/workers.js',
+    default: './dist/workers.js',
+  });
   assert.equal(pkg.peerDependenciesMeta?.['@cloudflare/playwright']?.optional, true);
   const result = await build({
     entryPoints: ['dist/workers.js'], absWorkingDir: fileURLToPath(new URL('..', import.meta.url)), bundle: true, write: false, metafile: true, format: 'esm',

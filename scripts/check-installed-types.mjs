@@ -168,12 +168,13 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
           noEmit: true,
           types: ['node'],
         },
-        include: ['consumer.ts'],
+        include: ['consumer.ts', 'consumer.cts'],
       }, null, 2),
     );
     await writeFile(join(directory, 'consumer.ts'), CONSUMER_FIXTURE);
+    await writeFile(join(directory, 'consumer.cts'), CONSUMER_FIXTURE);
     await run(directory, baseEnv, [tscBin, '--project', 'tsconfig.json']);
-    return { installedTypesOmitOptional: true };
+    return { installedTypesOmitOptional: true, installedCjsTypesOmitOptional: true };
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
   }
