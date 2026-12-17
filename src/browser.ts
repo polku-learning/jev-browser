@@ -293,7 +293,7 @@ export class JevBrowser {
     const operation: Operation = { signal, budget, deadline: performance.now() + timeoutMs, timeoutMs };
     if (signal.aborted) throw classifyFailure(signal.reason, operation, this.lifetime.signal.reason, this.page.isClosed());
     acquirePageLease(this.page, this, this.leasedPages);
-    this.nativeBrowser.operate(true);
+    this.nativeBrowser.beginOperate();
     const task = Promise.resolve().then(async () => { await this.policyReady; return fn(operation); });
     this.active = task;
     try {
@@ -301,9 +301,12 @@ export class JevBrowser {
     } catch (error) {
       throw classifyFailure(error, operation, this.lifetime.signal.reason, this.page.isClosed());
     } finally {
-      this.nativeBrowser.operate(false);
-      if (this.active === task) this.active = undefined;
-      releasePageLeases(this, this.leasedPages);
+      try {
+        await this.nativeBrowser.finishOperate({ signal, deadline: operation.deadline });
+      } finally {
+        if (this.active === task) this.active = undefined;
+        releasePageLeases(this, this.leasedPages);
+      }
     }
   }
 
