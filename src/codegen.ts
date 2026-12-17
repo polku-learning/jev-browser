@@ -25,20 +25,45 @@ function locatorExpression(spec: SemanticLocatorSpec): string {
   return `${framePrefix}.locator(${quote(spec.tag)})`;
 }
 
-function valueExpression(valueKey: string | undefined, valuesVar: string): string {
-  if (!valueKey) return quote('');
-  if (valueKey.startsWith('/')) {
-    const segments = valueKey
-      .slice(1)
-      .split('/')
-      .map(s => s.replaceAll('~1', '/').replaceAll('~0', '~'));
-    const accessor = segments.map(seg => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(seg) ? `.${seg}` : `[${quote(seg)}]`)).join('');
-    return `String(${valuesVar}${accessor})`;
-  }
-  return `String(${valuesVar}[${quote(valueKey)}])`;
+function decodePointerSegments(pointer: string): string[] {
+  return pointer
+    .slice(1)
+    .split('/')
+    .map(segment => segment.replaceAll('~1', '/').replaceAll('~0', '~'));
 }
 
-function stepToLine(step: TrajectoryStep, valuesVar: string): string {
+function stepValueKey(step: TrajectoryStep): string | undefined {
+  if (!step.locator || !step.valueKey) return undefined;
+  if (step.kind === 'fill') return step.valueKey;
+  if (step.kind === 'select' && !step.options?.length && !step.option) return step.valueKey;
+  return undefined;
+}
+
+function valueExpression(valueKey: string | undefined, valuesVar: string, helperName: string): string {
+  if (!valueKey) return quote('');
+  if (valueKey.startsWith('/')) {
+    return `${helperName}(${valuesVar}, ${JSON.stringify(decodePointerSegments(valueKey))})`;
+  }
+  return `String(${valuesVar}[${quote(valueKey)}] ?? '')`;
+}
+
+function renderPointerHelper(helperName: string): string[] {
+  return [
+    `function ${helperName}(root: Record<string, unknown>, path: readonly string[]): string {`,
+    '  let current: unknown = root;',
+    '  for (const segment of path) {',
+    "    if (typeof current !== 'object' || current === null || !Object.hasOwn(current, segment)) {",
+    "      return '';",
+    '    }',
+    '    current = Reflect.get(current, segment);',
+    '  }',
+    "  return current === undefined || current === null ? '' : String(current);",
+    '}',
+    '',
+  ];
+}
+
+function stepToLine(step: TrajectoryStep, valuesVar: string, helperName: string): string {
   if (step.kind === 'scroll') {
     const dy = step.direction === 'up' ? -600 : 600;
     return `await page.mouse.wheel(0, ${dy});`;
@@ -50,7 +75,7 @@ function stepToLine(step: TrajectoryStep, valuesVar: string): string {
     case 'hover': return `await ${loc}.hover();`;
     case 'check': return `await ${loc}.check();`;
     case 'uncheck': return `await ${loc}.uncheck();`;
-    case 'fill': return `await ${loc}.fill(${valueExpression(step.valueKey, valuesVar)});`;
+    case 'fill': return `await ${loc}.fill(${valueExpression(stepValueKey(step), valuesVar, helperName)});`;
     case 'press': return `await ${loc}.press(${quote(step.key ?? 'Enter')});`;
     case 'select': {
       if (step.options?.length) {
@@ -59,7 +84,7 @@ function stepToLine(step: TrajectoryStep, valuesVar: string): string {
       if (step.option) {
         return `await ${loc}.selectOption({ label: ${quote(step.option.label)} });`;
       }
-      return `await ${loc}.selectOption(${valueExpression(step.valueKey, valuesVar)});`;
+      return `await ${loc}.selectOption(${valueExpression(stepValueKey(step), valuesVar, helperName)});`;
     }
     case 'deselect': return `await ${loc}.selectOption([]);`;
     default: return `// Unsupported step kind: ${step.kind}`;
@@ -73,22 +98,27 @@ function stepToLine(step: TrajectoryStep, valuesVar: string): string {
 export function exportPlaywrightCode(record: TrajectoryRecord, options: PlaywrightCodegenOptions = {}): string {
   const format = options.format ?? 'test';
   const valuesVar = options.valuesVar ?? 'values';
-  const lines = record.steps.map(step => stepToLine(step, valuesVar));
+  const helperName = valuesVar === 'readValue' ? 'readInputValue' : 'readValue';
+  const lines = record.steps.map(step => stepToLine(step, valuesVar, helperName));
 
   if (format === 'steps') {
     return lines.join('\n') + (lines.length ? '\n' : '');
   }
 
   const testName = options.testName ?? record.instruction;
-  const usesValues = record.steps.some(s => s.kind === 'fill' && s.valueKey);
+  const valueKeys = record.steps.map(stepValueKey).filter((key): key is string => key !== undefined);
+  const usesValues = valueKeys.length > 0;
+  const usesPointerValues = valueKeys.some(key => key.startsWith('/'));
+  const usesPage = lines.some(line => !line.startsWith('//'));
   const body = lines.map(l => `  ${l}`).join('\n');
   const header = [
     `import { test } from '${['@playwright', 'test'].join('/')}';`,
     '',
+    ...(usesPointerValues ? renderPointerHelper(helperName) : []),
     `// Ejected from jev-browser trajectory (${record.key.slice(0, 12)})`,
     `// Start route: ${record.startRoute}`,
-    `test(${quote(testName)}, async ({ page }) => {`,
-    ...(usesValues ? [`  const ${valuesVar}: Record<string, any> = {}; // Supply your test inputs here`] : []),
+    `test(${quote(testName)}, async (${usesPage ? '{ page }' : ''}) => {`,
+    ...(usesValues ? [`  const ${valuesVar}: Record<string, unknown> = {}; // Supply your test inputs here`] : []),
     body,
     '});',
     '',

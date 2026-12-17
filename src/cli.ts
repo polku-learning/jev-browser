@@ -114,8 +114,16 @@ async function main(): Promise<void> {
     let records: TrajectoryRecord[] = [];
     if (isSqlitePath(file)) {
       const store = new SqliteTrajectoryStore(file);
-      try { records = wantedKey ? (await store.get(wantedKey) ? [await store.get(wantedKey) as TrajectoryRecord] : []) : await store.list(); }
-      finally { await store.close(); }
+      try {
+        if (wantedKey) {
+          const found = await store.get(wantedKey);
+          records = found ? [found] : [];
+        } else {
+          records = await store.list();
+        }
+      } finally {
+        await store.close();
+      }
     } else {
       const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, TrajectoryRecord>;
       records = wantedKey ? (raw[wantedKey] ? [raw[wantedKey]] : []) : Object.values(raw);
