@@ -1,4 +1,4 @@
-import type { ElementHandle, Page } from 'playwright-core';
+import type { ElementHandle, Locator, Page } from 'playwright-core';
 import type { DecisionEngine } from '../decision.js';
 import type { DesignAuditOptions, DesignAuditResult } from '../design-audit.js';
 import { BrowserError } from '../errors.js';
@@ -78,7 +78,7 @@ export async function resolveNativeTarget(
   pending: Pending | undefined,
   target: string,
   frameIndex?: number,
-) {
+): Promise<ElementHandle | Locator> {
   const id = refId(target);
   if (elementRef.test(id)) {
     const captured = snapshotCapture?.refs.has(id) ? snapshotCapture : pending?.captured;
@@ -110,7 +110,7 @@ export async function withScopedRef<T>(
     throw new BrowserError('STALE_TARGET', 'The scope ref is expired or from another page. Take a new snapshot, or locate it again.');
   }
   await verifyCapturedTarget(page, captured, ref, operation.signal);
-  const handle = (await ref.handle.evaluateHandle(element => element)) as ElementHandle<Element>;
+  const handle = (await ref.handle.evaluateHandle(element => element)) as ElementHandle;
   try {
     return await fn({ frame: ref.frame, handle });
   } finally {

@@ -43,6 +43,7 @@ const packed = JSON.parse((await run([npm, 'pack', '--json'])).stdout)[0];
 assert.ok(packed.files.some(f => f.path === 'dist/dom.bundle.cjs'));
 // Only the self-contained bundle is injected. The unbundled module would import a development dependency.
 assert.ok(!packed.files.some(f => f.path === 'dist/dom.js'));
+assert.ok(!packed.files.some(f => f.path === 'dist/dom.d.ts'));
 assert.ok(packed.files.some(f => f.path === 'dist/session-worker.js'));
 assert.ok(!packed.files.some(f => /^dist\/pi\.(?:js|d\.ts)(?:\.map)?$/.test(f.path)));
 assert.ok(!packed.files.some(f => f.path === 'docs/pi.md'));

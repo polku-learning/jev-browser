@@ -12,7 +12,7 @@ export interface NativeBrowserConfig {
   allowEvaluate?: boolean;
 }
 
-type Target = Locator | ElementHandle<Element>;
+type Target = Locator | ElementHandle;
 export interface NativeHost {
   page(): Page;
   select(page: Page): Promise<void>;

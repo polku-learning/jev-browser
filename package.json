@@ -36,6 +36,7 @@
   "files": [
     "dist",
     "!dist/dom.js",
+    "!dist/dom.d.ts",
     "README.md",
     "README.ja.md",
     "LICENSE",

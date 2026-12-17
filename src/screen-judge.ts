@@ -22,9 +22,14 @@ export interface ScreenJudgeOptions {
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 }
+export interface ScreenJudgeOutput {
+  probabilities: Record<string, number>;
+  model?: string;
+  usage?: { input_tokens?: number; output_tokens?: number };
+}
 /** A caller adapter for another protocol or an in-process model. It must return one probability (0..1) per item id. */
 export interface ScreenJudge {
-  judge(input: ScreenJudgeInput, options?: { signal?: AbortSignal }): Promise<{ probabilities: Record<string, number>; model?: string; usage?: { input_tokens?: number; output_tokens?: number } }>;
+  judge(input: ScreenJudgeInput, options?: { signal?: AbortSignal }): Promise<ScreenJudgeOutput>;
 }
 export interface ScreenJudgeInput {
   images: { data: string; mimeType: 'image/png' }[];
@@ -93,6 +98,15 @@ function hasAttachedPage(state: Record<string, unknown> | undefined): boolean {
   return Boolean(state && typeof state === 'object' && 'page' in state && state.page !== undefined && state.page !== null);
 }
 
+function normalizeJudgeUsage(value: unknown): ScreenJudgeOutput['usage'] {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const usage: NonNullable<ScreenJudgeOutput['usage']> = {};
+  if (typeof raw.input_tokens === 'number') usage.input_tokens = raw.input_tokens;
+  if (typeof raw.output_tokens === 'number') usage.output_tokens = raw.output_tokens;
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
 /** System One-compatible image judge (Workers AI run URL or System One API root). */
 export class SystemOneScreenJudge implements ScreenJudge {
   readonly defaultThreshold: number;
@@ -115,7 +129,7 @@ export class SystemOneScreenJudge implements ScreenJudge {
     this.#fetch = createNoRedirectFetch(options.fetch);
     this.#timeoutMs = options.timeoutMs ?? 30_000;
   }
-  async judge(input: ScreenJudgeInput, options: { signal?: AbortSignal } = {}) {
+  async judge(input: ScreenJudgeInput, options: { signal?: AbortSignal } = {}): Promise<ScreenJudgeOutput> {
     const frameUntrusted = hasAttachedPage(input.state);
     const questions = Object.fromEntries(Object.entries(input.items).map(([id, instructions]) => [id, {
       type: 'noul',
@@ -142,7 +156,8 @@ export class SystemOneScreenJudge implements ScreenJudge {
     for (const id of Object.keys(input.items)) {
       probabilities[id] = judgedProbability(answers[id]?.noul, id);
     }
-    return { probabilities, ...(answer.model ? { model: String(answer.model) } : {}), ...(answer.usage && typeof answer.usage === 'object' ? { usage: answer.usage as Record<string, unknown> } : {}) };
+    const usage = normalizeJudgeUsage(answer.usage);
+    return { probabilities, ...(answer.model ? { model: String(answer.model) } : {}), ...(usage ? { usage } : {}) };
   }
 }
 export const screenJudge = (value: ScreenJudge | ScreenJudgeOptions): ScreenJudge & { defaultThreshold?: number } =>

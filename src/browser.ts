@@ -424,7 +424,7 @@ export class JevBrowser {
     return compareSemanticBatchOp(createSemanticHost(this.hostSource()), requests, options, true);
   }
 
-  async screenshot(options: OperationOptions = {}): Promise<Buffer> {
+  async screenshot(options: OperationOptions = {}): Promise<Uint8Array> {
     return this.exclusive(options, async operation => {
       operation.signal.throwIfAborted();
       return this.page.screenshot({ type: 'png', timeout: remainingTime(operation), signal: operation.signal });

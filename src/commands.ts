@@ -329,7 +329,7 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
       }
       return browser.extract(request.instruction, schema, { ...options, recordsScope: request.recordsScope });
     }
-    case 'screenshot': return { mimeType: 'image/png', data: (await browser.screenshot(options)).toString('base64') };
+    case 'screenshot': return { mimeType: 'image/png', data: Buffer.from(await browser.screenshot(options)).toString('base64') };
     case 'close': await browser.close(); return { status: 'closed' };
     default: return browser.native(request as NativeCommand, options);
   }

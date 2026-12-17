@@ -1,5 +1,6 @@
 // Bundled once for evaluation in a frame. It contains no model-generated code.
 import { computeAccessibleName, getRole, isInaccessible } from 'dom-accessibility-api';
+import type { SemanticTextKind } from './types.js';
 
 const normalize = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
 function inert(el: Element): boolean {
@@ -150,7 +151,6 @@ export function progressChanged(previous?: string, scopedRoots?: Element[]): str
   return key;
 }
 const actionableRoles = new Set(['button','link','textbox','searchbox','checkbox','radio','switch','combobox','listbox','menuitem','menuitemcheckbox','menuitemradio','tab','option']);
-export type SemanticTextKind = 'text' | 'href' | 'checked';
 export function observe(options: { maxElements: number; maxTexts: number; maxHrefs?: number }, scopedRoots?: Element[], explicitRecords?: Element[], excludedRoots?: Element[]) {
   const nodes: Element[] = [];
   const elements: ReturnType<typeof describe>[] = [];
