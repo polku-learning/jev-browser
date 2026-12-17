@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { JevBrowser } from '../dist/index.js';
+import { httpServer } from './helpers.mjs';
 
 const IS_WIN = process.platform === 'win32';
 
-async function startDownloadFixtureServer() {
-  const server = createServer((req, res) => {
+function startDownloadFixtureServer() {
+  return httpServer((req, res) => {
     if (req.url === '/file.txt') {
       res.writeHead(200, {
         'content-type': 'text/plain; charset=utf-8',
@@ -21,27 +21,30 @@ async function startDownloadFixtureServer() {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><html><body><a id="dl" href="/file.txt">Download report</a></body></html>');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  return {
-    url: `http://127.0.0.1:${address.port}`,
-    close: () => new Promise(resolve => server.close(resolve)),
-  };
 }
 
 test('NativeBrowser downloads and trace harden output files to 0o600 inside a pre-existing 0o755 output directory', async t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'jev-browser-perms-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let server;
+  let core;
+  t.after(async () => {
+    try {
+      await core?.close();
+    } finally {
+      try {
+        await server?.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 
   const outDir = path.join(dir, 'existing-artifacts');
   mkdirSync(outDir);
   if (!IS_WIN) chmodSync(outDir, 0o755);
 
-  const server = await startDownloadFixtureServer();
-  t.after(() => server.close());
-
-  const core = await JevBrowser.launch({ outputDir: outDir });
-  t.after(() => core.close());
+  server = await startDownloadFixtureServer();
+  core = await JevBrowser.launch({ outputDir: outDir });
 
   await core.native({ command: 'trace', action: 'start' });
   await core.native({ command: 'navigate', url: server.url });
