@@ -77,7 +77,8 @@ export function parseCLI(argv = process.argv.slice(2)) {
   if (values.provider !== undefined && !['jev', 'openai'].includes(values.provider)) throw new BrowserError('INVALID_ARGUMENT', '--provider must be jev or openai.');
   if (values['tool-profile'] !== undefined && !['full', 'compact', 'minimal'].includes(values['tool-profile'])) throw new BrowserError('INVALID_ARGUMENT', '--tool-profile must be full, compact or minimal.');
   if (values.gpu !== undefined && !['auto', 'hardware', 'swiftshader'].includes(values.gpu)) throw new BrowserError('INVALID_ARGUMENT', '--gpu must be auto, hardware or swiftshader.');
-  const contextOptions = { ...file.contextOptions, ...contextFlags(values) };
+  const { storageState: contextStorageState, ...fileContextOptions } = file.contextOptions ?? {};
+  const contextOptions = { ...fileContextOptions, ...contextFlags(values) };
   // --allow-evaluate is the older spelling of --caps evaluate.
   const capabilities = parseCapabilities(values.caps, values['allow-evaluate']);
   const validBlockTypes = new Set(['image', 'font', 'media', 'stylesheet', 'other']);
@@ -94,7 +95,7 @@ export function parseCLI(argv = process.argv.slice(2)) {
     timeoutMs: positive(values['timeout-ms'], '--timeout-ms'), model: values.model, ...(values.provider ? { provider: values.provider as 'jev' | 'openai' } : {}), ...(values['base-url'] ? { baseURL: values['base-url'] } : {}), ...(values['trajectory-file'] ? { trajectoryFile: values['trajectory-file'] } : {}), ...(values['decision-cache-file'] ? { decisionCacheFile: values['decision-cache-file'] } : {}),
     maxElements: positive(values['max-elements'], '--max-elements'), maxTexts: positive(values['max-texts'], '--max-texts'), maxCandidates: positive(values['max-candidates'], '--max-candidates'),
     cdpEndpoint: values['cdp-endpoint'] ?? file.cdpEndpoint, wsEndpoint: values['ws-endpoint'] ?? file.wsEndpoint, cdpHeaders: file.cdpHeaders, userDataDir: values['user-data-dir'] ?? file.userDataDir,
-    storageState: values['storage-state'] ?? file.storageState, storageStateTtlMs: positive(values['storage-state-ttl-ms'], '--storage-state-ttl-ms'), ...(values['safety-policy-file'] ? { safetyPolicy: loadSafetyPolicyFile(values['safety-policy-file']) } : {}), outputDir: values['output-dir'],
+    storageState: values['storage-state'] ?? file.storageState ?? contextStorageState, storageStateTtlMs: positive(values['storage-state-ttl-ms'], '--storage-state-ttl-ms'), ...(values['safety-policy-file'] ? { safetyPolicy: loadSafetyPolicyFile(values['safety-policy-file']) } : {}), outputDir: values['output-dir'],
     // CLI/MCP uploads have no implicit read root; --file-root . grants the working directory.
     fileRoots: values['file-root'] ?? [], allowEvaluate: capabilities.includes('evaluate'), screenOnly: values['screen-only'], screenFollowPopups: values['screen-follow-popups'],
     ...(blockResources.length ? { blockResources: blockResources as BrowserLaunchOptions['blockResources'] } : {}),
