@@ -98,7 +98,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
   }
   async function capture(purpose:'act'|'readback'='act'): Promise<Captured> {
     const current=activeRegions.get(purpose);
-    if(current&&current.url===host.page().url()&&await current.ref.handle.evaluate(el=>el.isConnected&&!el.closest('[inert],[aria-hidden="true"]')).catch(()=>false)&&await current.ref.handle.isVisible().catch(()=>false)){
+    if(current&&current.url===host.page().url()&&await current.ref.handle.evaluate(el=>el.isConnected&&!(el as Element).closest('[inert],[aria-hidden="true"]')).catch(()=>false)&&await current.ref.handle.isVisible().catch(()=>false)){
       const scoped=await host.captureRegion(current.ref);captures.add(scoped);return scoped;
     }
     activeRegions.delete(purpose);

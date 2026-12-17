@@ -34,6 +34,7 @@ export interface ElementInfo {
   filled?: boolean;
   options?: { index: number; label: string; value: string; selected: boolean; disabled: boolean }[];
 }
+export type SemanticTextKind = 'text' | 'href' | 'checked';
 export interface TextEvidence {
   attribute?: string;
   role: string;

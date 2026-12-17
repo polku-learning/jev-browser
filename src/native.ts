@@ -55,13 +55,13 @@ export function normalizeTemporalInput(inputType: string, raw: string): string {
 }
 
 /** Reliably clear and overwrite text and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
-async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
+async function fillRobust(target: Locator | ElementHandle, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
   const readMeta = (el: Element) => {
     if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
     if (el instanceof HTMLTextAreaElement) return { tag: 'textarea' as const, type: '', value: el.value };
     return { tag: 'other' as const, type: '', value: '' };
   };
-  const meta = await ('count' in target ? (target as Locator).evaluate(readMeta) : (target as ElementHandle<Element>).evaluate(readMeta))
+  const meta = await ('count' in target ? (target as Locator).evaluate(readMeta) : (target as ElementHandle).evaluate(readMeta))
     .catch(() => ({ tag: 'other' as const, type: '', value: '' }));
 
   const value = meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) ? normalizeTemporalInput(meta.type, rawText) : rawText;
@@ -74,7 +74,7 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
 
   if (meta.tag === 'input' || meta.tag === 'textarea') {
     const readVal = (el: Element) => (el as HTMLInputElement | HTMLTextAreaElement).value;
-    const after = await ('count' in target ? (target as Locator).evaluate(readVal) : (target as ElementHandle<Element>).evaluate(readVal)).catch(() => value);
+    const after = await ('count' in target ? (target as Locator).evaluate(readVal) : (target as ElementHandle).evaluate(readVal)).catch(() => value);
     if (after !== value) {
       // Fallback for stubborn pre-filled date/time or controlled inputs: native value setter + input/change events.
       const forceSet = (el: Element, next: string) => {
@@ -86,13 +86,13 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
         el.dispatchEvent(new Event('change', { bubbles: true }));
       };
       if ('count' in target) await (target as Locator).evaluate(forceSet, value);
-      else await (target as ElementHandle<Element>).evaluate(forceSet, value);
+      else await (target as ElementHandle).evaluate(forceSet, value);
     }
   }
 }
 
 export class NativeBrowser extends BrowserEvents {
-  async executeResolved(c: ParsedNativeCommand, target: Locator | ElementHandle<Element>, op: OperationContext): Promise<Record<string, unknown>> {
+  async executeResolved(c: ParsedNativeCommand, target: Locator | ElementHandle, op: OperationContext): Promise<Record<string, unknown>> {
     const time = { timeout: op.timeoutMs, signal: op.signal }; op.signal.throwIfAborted();
     return this.action(async () => {
       switch (c.command) {
@@ -234,7 +234,7 @@ export class NativeBrowser extends BrowserEvents {
             case 'visible': return t!.isVisible(); case 'hidden': return !(await t!.isVisible());
             case 'enabled': return t!.isEnabled(); case 'checked': return t!.isChecked();
             case 'text': return t!.textContent(); case 'value': return t!.inputValue();
-            case 'count': return 'count' in t! ? (t as Locator).count() : (await (t as ElementHandle<Element>).evaluate(e => e.isConnected)) ? 1 : 0;
+            case 'count': return 'count' in t! ? (t as Locator).count() : (await (t as ElementHandle).evaluate(e => e.isConnected)) ? 1 : 0;
           }
         };
         if (!await poll(actual, c.expected ?? true, Math.min(op.timeoutMs, 5000), op.signal)) throw new BrowserError('ASSERTION_FAILED', `Native ${c.property} assertion did not match the expected value.`);

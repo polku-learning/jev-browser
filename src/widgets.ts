@@ -25,8 +25,9 @@ export async function applyCombobox(input:InputBinding,ref:ElementRef,observed:C
     const operation=host.operation();
     try{
       const wait=await control.frame.waitForFunction(({element,wanted})=>{
-        const value=element.getAttribute('aria-valuetext')??(element instanceof HTMLInputElement?element.value:(element as HTMLElement).innerText);
-        return element.isConnected&&element.getAttribute('aria-expanded')!=='true'&&value===wanted;
+        const el=element as Element;
+        const value=el.getAttribute('aria-valuetext')??(el instanceof HTMLInputElement?el.value:(el as HTMLElement).innerText);
+        return el.isConnected&&el.getAttribute('aria-expanded')!=='true'&&value===wanted;
       },{element:control.handle,wanted:input.value},{timeout:operation.timeoutMs,signal:operation.signal,polling:50});
       await wait.dispose();
     }catch{operation.signal.throwIfAborted();throw new BrowserError('VALUE_MISMATCH','The combobox did not expose the selected value after the option click.');}

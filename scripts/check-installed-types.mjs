@@ -10,7 +10,7 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const { devDependencies } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
 const tscBin = join(repoRoot, 'node_modules', 'typescript', 'bin', 'tsc');
 
-function run(directory, baseEnv, args) {
+function exec(directory, baseEnv, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: directory,
@@ -28,10 +28,39 @@ function run(directory, baseEnv, args) {
     child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('close', code => {
       clearTimeout(timer);
-      if (code !== 0) reject(new Error(`Installed typecheck failed (${code})\n${stdout}\n${stderr}`));
-      else resolve({ stdout, stderr });
+      resolve({ code: code ?? 1, stdout, stderr });
     });
   });
+}
+
+async function run(directory, baseEnv, args) {
+  const result = await exec(directory, baseEnv, args);
+  if (result.code !== 0) {
+    throw new Error(`Installed typecheck failed (${result.code})\n${result.stdout}\n${result.stderr}`);
+  }
+  return result;
+}
+
+async function runAllowingUpstreamPlaywright(directory, baseEnv, tsconfigFile) {
+  const result = await exec(directory, baseEnv, [tscBin, '--project', tsconfigFile, '--pretty', 'false']);
+  if (result.code === 0) return { ignoredPlaywrightDiagnostics: 0 };
+  const combined = `${result.stdout}\n${result.stderr}`;
+  const diagnostics = combined
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => /error TS\d+:/.test(line));
+  if (diagnostics.length === 0) {
+    throw new Error(`Installed typecheck (${tsconfigFile}) failed (${result.code})\n${result.stdout}\n${result.stderr}`);
+  }
+  const disallowed = diagnostics.filter(
+    line => !line.replaceAll('\\', '/').startsWith('node_modules/playwright-core/'),
+  );
+  if (disallowed.length > 0) {
+    throw new Error(
+      `Installed typecheck (${tsconfigFile}) reported diagnostics outside playwright-core:\n${disallowed.join('\n')}`,
+    );
+  }
+  return { ignoredPlaywrightDiagnostics: diagnostics.length };
 }
 
 const CONSUMER_FIXTURE = `import type { Locator, Page } from 'playwright-core';
@@ -39,6 +68,7 @@ import {
   JevBrowser,
   JevDecisionEngine,
   OpenAIDecisionEngine,
+  SystemOneScreenJudge,
   createDecisionEngine,
   type DecisionChoiceQuestion,
   type DecisionEngine,
@@ -50,6 +80,8 @@ import {
   type DecisionUsage,
   type JevOptions,
   type OpenAIDecisionOptions,
+  type ScreenJudge,
+  type ScreenJudgeOutput,
 } from '@tontoko/jev-browser';
 import { createMcpServer, type ToolProfile } from '@tontoko/jev-browser/mcp';
 import { semanticMatchers, type SemanticMatcherOptions } from '@tontoko/jev-browser/playwright';
@@ -108,6 +140,9 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   workerOpts: BrowserRunOptions;
   workerSession: Promise<BrowserRunSession>;
   workerBrowser: JevBrowser;
+  screenshotBytes: Promise<Uint8Array>;
+  judge: ScreenJudge;
+  judgeOut: Promise<ScreenJudgeOutput>;
   request: DecisionRequest;
   result: DecisionResult;
 } {
@@ -116,6 +151,9 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   const engineC = new JevDecisionEngine(jevOptionsWithCustomFetch);
   void new OpenAIDecisionEngine(openAiOptionsWithCustomFetch);
   const browser = new JevBrowser({ page, engine: engineA });
+  const screenshotBytes: Promise<Uint8Array> = browser.screenshot();
+  const judge: ScreenJudge = new SystemOneScreenJudge({ baseURL: 'https://judge.example.test', model: 'test' });
+  const judgeOut: Promise<ScreenJudgeOutput> = judge.judge({ images: [], state: {}, items: { ok: 'Is it ok?' } });
   const mcpProfile: ToolProfile = 'compact';
   void createMcpServer(browser, { toolProfile: mcpProfile });
   const matcherOpts: SemanticMatcherOptions = { property: 'text' };
@@ -130,7 +168,72 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, { actorPool: pool, actions: {} });
   void faultScope;
   void traceReplay;
-  return { engineA, engineB, engineC, mcpProfile, matcherOpts, workerOpts, workerSession, workerBrowser, request, result };
+  return {
+    engineA,
+    engineB,
+    engineC,
+    mcpProfile,
+    matcherOpts,
+    workerOpts,
+    workerSession,
+    workerBrowser,
+    screenshotBytes,
+    judge,
+    judgeOut,
+    request,
+    result,
+  };
+}
+`;
+
+const WORKERS_CONSUMER_FIXTURE = `import {
+  JevBrowser,
+  OpenAIDecisionEngine,
+  attachBrowserRunPage,
+  createDecisionEngine,
+  launchBrowserRun,
+  type BrowserRunOptions,
+  type BrowserRunSession,
+  type DecisionEngine,
+  type DecisionRequest,
+  type DecisionResult,
+  type ScreenJudge,
+  type ScreenJudgeInput,
+  type ScreenJudgeResult,
+} from '@tontoko/jev-browser/workers';
+
+export function exerciseWorkersEntrypoint(binding: unknown, page: unknown, judge: ScreenJudge): {
+  engine: DecisionEngine;
+  session: Promise<BrowserRunSession>;
+  browser: JevBrowser;
+  screenshotBytes: Promise<Uint8Array>;
+  sampleRequest: DecisionRequest;
+  sampleResult: DecisionResult;
+  judgeInput: ScreenJudgeInput;
+  judgeResultType: ScreenJudgeResult | undefined;
+} {
+  const engine = createDecisionEngine({
+    provider: 'openai',
+    baseURL: 'https://api.example.test/v1',
+    model: 'test',
+    fetch: globalThis.fetch,
+  });
+  void new OpenAIDecisionEngine({
+    baseURL: 'https://api.example.test/v1',
+    model: 'test',
+    fetch: globalThis.fetch,
+  });
+  const opts: BrowserRunOptions = { keepAlive: 60_000, engine };
+  const session = launchBrowserRun(binding, opts);
+  const browser = attachBrowserRunPage(page, { engine, judge });
+  const screenshotBytes: Promise<Uint8Array> = browser.screenshot();
+  const sampleRequest: DecisionRequest = {
+    state: { ok: true },
+    questions: { action: { type: 'choice', instructions: 'Pick one', criteria: { a: 'ok' } } },
+  };
+  const sampleResult: DecisionResult = { answers: { action: { choice: 'a', confidence: 1 } } };
+  const judgeInput: ScreenJudgeInput = { images: [], state: {}, items: { ok: 'Is it ok?' } };
+  return { engine, session, browser, screenshotBytes, sampleRequest, sampleResult, judgeInput, judgeResultType: undefined };
 }
 `;
 
@@ -154,26 +257,74 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
       { code: 'ENOENT' },
       '@typesafe-ai/sdk must not be installed under --omit=optional',
     );
+    const sharedCompilerOptions = {
+      target: 'ES2022',
+      module: 'NodeNext',
+      moduleResolution: 'NodeNext',
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      skipLibCheck: false,
+      noEmit: true,
+    };
+    await writeFile(join(directory, 'consumer.ts'), CONSUMER_FIXTURE);
+    await writeFile(join(directory, 'consumer-workers.ts'), WORKERS_CONSUMER_FIXTURE);
+
     await writeFile(
       join(directory, 'tsconfig.json'),
       JSON.stringify({
         compilerOptions: {
-          target: 'ES2022',
-          module: 'NodeNext',
-          moduleResolution: 'NodeNext',
+          ...sharedCompilerOptions,
           lib: ['ES2022', 'DOM', 'DOM.Iterable', 'ESNext.Disposable'],
-          strict: true,
-          noUncheckedIndexedAccess: true,
-          skipLibCheck: false,
-          noEmit: true,
           types: ['node'],
         },
         include: ['consumer.ts'],
       }, null, 2),
     );
-    await writeFile(join(directory, 'consumer.ts'), CONSUMER_FIXTURE);
+    await writeFile(
+      join(directory, 'tsconfig.no-dom.json'),
+      JSON.stringify({
+        compilerOptions: {
+          ...sharedCompilerOptions,
+          lib: ['ES2022', 'ESNext.Disposable'],
+          types: ['node'],
+        },
+        include: ['consumer.ts'],
+      }, null, 2),
+    );
+    await writeFile(
+      join(directory, 'tsconfig.workers.json'),
+      JSON.stringify({
+        compilerOptions: {
+          ...sharedCompilerOptions,
+          lib: ['ES2022', 'WebWorker', 'ESNext.Disposable'],
+          types: [],
+        },
+        include: ['consumer-workers.ts'],
+      }, null, 2),
+    );
+    await writeFile(
+      join(directory, 'tsconfig.exact-optional.json'),
+      JSON.stringify({
+        compilerOptions: {
+          ...sharedCompilerOptions,
+          lib: ['ES2022', 'DOM', 'DOM.Iterable', 'ESNext.Disposable'],
+          types: ['node'],
+          exactOptionalPropertyTypes: true,
+        },
+        include: ['consumer.ts'],
+      }, null, 2),
+    );
+
     await run(directory, baseEnv, [tscBin, '--project', 'tsconfig.json']);
-    return { installedTypesOmitOptional: true };
+    await runAllowingUpstreamPlaywright(directory, baseEnv, 'tsconfig.no-dom.json');
+    await runAllowingUpstreamPlaywright(directory, baseEnv, 'tsconfig.workers.json');
+    await run(directory, baseEnv, [tscBin, '--project', 'tsconfig.exact-optional.json']);
+    return {
+      installedTypesOmitOptional: true,
+      installedTypesNoDom: true,
+      installedTypesWorkersNoNode: true,
+      installedTypesExactOptional: true,
+    };
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
   }

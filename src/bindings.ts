@@ -88,7 +88,8 @@ export interface ControlState {
 }
 /** This returns local values only. It is not part of the model observation. */
 export async function readControl(ref: ElementRef): Promise<ControlState> {
-  return ref.handle.evaluate(el => {
+  return ref.handle.evaluate(node => {
+    const el = node as Element;
     const input = el as HTMLInputElement;
     let value: string | boolean | string[] | undefined;
     if (el instanceof HTMLSelectElement) {
@@ -147,7 +148,7 @@ export async function bindingAuthority(bindings: { input: InputBinding; ref: Ele
       if(entries.some(entry=>!entry.node.isConnected))return {valid:false,stale:true,index:-1};
       const targets=entries.filter(entry=>entry.binding).map(entry=>entry.node);
       if(new Set(targets).size!==targets.length)return {valid:false,index:-1};
-      const owners=entries.map(entry=>(entry.node as HTMLInputElement).form??entry.node.closest('form'));
+      const owners=entries.map(entry=>(entry.node as HTMLInputElement).form??(entry.node as Element).closest('form'));
       const index=owners.findIndex(Boolean),owner=owners[index];
       return {valid:owners.every(form=>!form||form===owner),index};
     },entries.map(({ref,binding})=>({node:ref.handle,binding})));
@@ -160,19 +161,19 @@ export async function bindingAuthority(bindings: { input: InputBinding; ref: Ele
 export async function sameNativeForm(a: ElementRef, b: ElementRef): Promise<boolean> {
   if(a.frame!==b.frame)return false;
   return a.handle.evaluate((el,other)=>{
-    const form=(el as HTMLInputElement).form??el.closest('form');
-    return !!form&&form===((other as HTMLInputElement).form??other.closest('form'));
+    const form=(el as HTMLInputElement).form??(el as Element).closest('form');
+    return !!form&&form===((other as HTMLInputElement).form??(other as Element).closest('form'));
   },b.handle);
 }
 export async function nativeFormValid(ref: ElementRef): Promise<boolean> {
   return ref.handle.evaluate(el=>{
-    const form=(el as HTMLInputElement).form??el.closest('form');
+    const form=(el as HTMLInputElement).form??(el as Element).closest('form');
     return !!form&&Array.from(form.elements).every(control=>(!('validity' in control)||(control as HTMLInputElement).validity.valid)&&control.getAttribute('aria-invalid')!=='true');
   });
 }
 export async function nativeFormBusy(ref: ElementRef): Promise<boolean> {
   return ref.handle.evaluate(el => {
-    const form = (el as HTMLInputElement).form ?? el.closest('form');
+    const form = (el as HTMLInputElement).form ?? (el as Element).closest('form');
     return !!form && (!!form.closest('[aria-busy="true"]') || Array.from(form.querySelectorAll('[aria-busy="true"]')).some(node => node.getClientRects().length > 0));
   });
 }
