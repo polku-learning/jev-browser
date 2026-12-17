@@ -11,6 +11,8 @@ import path from 'node:path';
 import {
   checkCommandContracts,
   checkDomBundlePurity,
+  checkExportedSubpathConditions,
+  checkExportedSyncGraphs,
   checkLayerBoundaries,
   checkPackageFilesPolicy,
   checkRedactionWiring,
@@ -31,6 +33,7 @@ import {
   buildRepoImportGraph,
   findCycles,
   findLintSuppressions,
+  findTopLevelAwaits,
   parseModuleImports,
   trackedFiles,
   transitiveClosure,
@@ -298,16 +301,24 @@ await check('optional-sdk-isolation', () => {
 let commandCount = 0;
 await check('contract-wiring', async () => {
   const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  for (const [subpath, target] of Object.entries(pkg.exports)) {
-    const importPath = typeof target === 'string' ? target : target.import;
-    const typesPath = typeof target === 'string' ? undefined : target.types;
-    assert.ok(existsSync(path.join(REPO_ROOT, importPath)), `missing dist export for ${subpath}: ${importPath}`);
-    if (typesPath) {
-      assert.ok(existsSync(path.join(REPO_ROOT, typesPath)), `missing dist types for ${subpath}: ${typesPath}`);
-    }
-  }
+  const fileExists = rel => existsSync(path.join(REPO_ROOT, rel));
+  assert.deepEqual(checkExportedSubpathConditions(pkg.exports, fileExists), []);
   for (const [binName, binPath] of Object.entries(pkg.bin)) {
     assert.ok(existsSync(path.join(REPO_ROOT, binPath)), `missing bin target for ${binName}: ${binPath}`);
+  }
+
+  const invalidExportCases = [
+    ['missing default', { '.': { types: './dist/index.d.ts', import: './dist/index.js' } }],
+    ['mismatched default', { '.': { types: './dist/index.d.ts', import: './dist/index.js', default: './dist/mcp.js' } }],
+    ['types not first', { '.': { import: './dist/index.js', types: './dist/index.d.ts', default: './dist/index.js' } }],
+    ['default before import', { '.': { types: './dist/index.d.ts', default: './dist/index.js', import: './dist/index.js' } }],
+    ['missing file on disk', { '.': { types: './dist/index.d.ts', import: './dist/missing.js', default: './dist/missing.js' } }],
+  ];
+  for (const [label, mutatedExports] of invalidExportCases) {
+    assert.ok(
+      checkExportedSubpathConditions(mutatedExports, fileExists).length > 0,
+      `mutation check (${label}): contract-wiring must reject invalid package.json#exports`,
+    );
   }
 
   const { commandSchemas, commandDescriptions } = await import('../dist/commands.js');
@@ -325,6 +336,46 @@ await check('contract-wiring', async () => {
       { hover: 'Execute native Playwright hover on the selected browser session. No model call.' },
     ).length > 0,
     'mutation check: contract-wiring must fail on fallback descriptions',
+  );
+});
+
+await check('exported-sync-graphs', () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const exportedEntries = Object.values(pkg.exports).map(target =>
+    target.import.replace(/^\.\//, '').replace(/^dist\//, 'src/').replace(/\.js$/, '.ts'),
+  );
+  const readRepoFile = file => readFileSync(path.join(REPO_ROOT, file), 'utf8');
+  assert.ok(
+    findTopLevelAwaits('src/mcp-stdio.ts', readRepoFile('src/mcp-stdio.ts')).length > 0,
+    'self-check: findTopLevelAwaits must detect bin entrypoint top-level await in src/mcp-stdio.ts',
+  );
+  assert.deepEqual(checkExportedSyncGraphs(graph, exportedEntries, readRepoFile), []);
+
+  const syntheticViolations = [
+    ['direct top-level await', 'export const x = await Promise.resolve(1);', 'export const h = 1;'],
+    ['transitive top-level await', "import { h } from './helper.js'; export const x = h;", 'export const h = await Promise.resolve(1);'],
+    ['transitive top-level for-await', "import { h } from './helper.js'; export const x = h;", 'export const h = []; for await (const v of [1]) { h.push(v); }'],
+    ['transitive top-level await-using', "import { h } from './helper.js'; export const x = h;", 'await using d = { async [Symbol.asyncDispose]() {} }; export const h = d;'],
+  ];
+  for (const [label, indexSource, helperSource] of syntheticViolations) {
+    const sources = new Map([['src/index.ts', indexSource], ['src/helper.ts', helperSource]]);
+    const synthetic = buildImportGraph([...sources.keys()], file => sources.get(file));
+    assert.ok(
+      checkExportedSyncGraphs(synthetic, ['src/index.ts'], file => sources.get(file)).length > 0,
+      `mutation check (${label}): exported-sync-graphs must reject top-level await`,
+    );
+  }
+
+  const allowedAsyncSources = new Map([
+    ['src/index.ts', "import { h } from './helper.js'; export async function run() { return await h(); }"],
+    ['src/helper.ts', 'export const h = async () => { for await (const v of [1]) return v; };'],
+    ['src/mcp-stdio.ts', "await import('./cli.js');"],
+  ]);
+  const allowedGraph = buildImportGraph([...allowedAsyncSources.keys()], file => allowedAsyncSources.get(file));
+  assert.deepEqual(
+    checkExportedSyncGraphs(allowedGraph, ['src/index.ts'], file => allowedAsyncSources.get(file)),
+    [],
+    'exported-sync-graphs must allow await inside functions and ignore non-exported bin entrypoints',
   );
 });
 

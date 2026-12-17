@@ -10,23 +10,28 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./mcp": {
       "types": "./dist/mcp.d.ts",
-      "import": "./dist/mcp.js"
+      "import": "./dist/mcp.js",
+      "default": "./dist/mcp.js"
     },
     "./playwright": {
       "types": "./dist/playwright.d.ts",
-      "import": "./dist/playwright.js"
+      "import": "./dist/playwright.js",
+      "default": "./dist/playwright.js"
     },
     "./workers": {
       "types": "./dist/workers.d.ts",
-      "import": "./dist/workers.js"
+      "import": "./dist/workers.js",
+      "default": "./dist/workers.js"
     },
     "./trace": {
       "types": "./dist/trace.d.ts",
-      "import": "./dist/trace.js"
+      "import": "./dist/trace.js",
+      "default": "./dist/trace.js"
     }
   },
   "bin": {
