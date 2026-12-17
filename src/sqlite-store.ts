@@ -1,9 +1,10 @@
-import { mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DecisionCacheStore } from './cache-key.js';
 import type { DecisionResult } from './decision.js';
+import { BrowserError } from './errors.js';
 import { redactSecrets } from './redact.js';
-import { hardenFilePermissionsSync } from './secure-fs.js';
+import { hardenFilePermissionsSync, OWNER_ONLY_DIR_MODE } from './secure-fs.js';
 import type { TrajectoryRecord, TrajectoryStore } from './trajectory.js';
 
 interface SqliteStatement {
@@ -25,8 +26,26 @@ const SQLITE_EXT_RE = /\.(?:sqlite3?|db)$/i;
 /** Returns true when a file path uses a SQLite extension (.sqlite, .sqlite3, .db). */
 export const isSqlitePath = (filePath: string): boolean => SQLITE_EXT_RE.test(filePath.trim());
 
+function assertNotSymlinkTarget(filePath: string): void {
+  for (const candidate of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new BrowserError('FILE_ACCESS_DENIED', `Refusing to open SQLite store through symlink or non-regular file: ${candidate}`);
+    }
+  }
+}
+
 async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
-  if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
+  if (filePath !== ':memory:') {
+    mkdirSync(dirname(filePath), { recursive: true, mode: OWNER_ONLY_DIR_MODE });
+    assertNotSymlinkTarget(filePath);
+  }
   const sqlite = await import('node:sqlite') as unknown as NodeSqliteModule;
   const db = new sqlite.DatabaseSync(filePath);
   if (filePath !== ':memory:') {

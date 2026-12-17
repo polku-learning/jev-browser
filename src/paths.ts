@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BrowserError } from './errors.js';
@@ -30,6 +30,28 @@ export class FileAccess {
     try { await lstat(target); throw new BrowserError('FILE_ACCESS_DENIED', 'Artifact path already exists. Choose a new filename.'); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     return target;
+  }
+  async finalize(path: string): Promise<void> {
+    const configured = resolve(this.output);
+    let root: string;
+    try { root = await realpath(configured); }
+    catch { throw new BrowserError('FILE_ACCESS_DENIED', 'Output must be inside the configured artifact directory.'); }
+    const resolved = resolve(path);
+    const target = within(root, resolved) && resolved !== root
+      ? resolved
+      : within(configured, resolved) && resolved !== configured
+        ? resolve(root, relative(configured, resolved))
+        : undefined;
+    if (!target) throw new BrowserError('FILE_ACCESS_DENIED', 'Output must be inside the configured artifact directory.');
+    let parentReal: string;
+    try { parentReal = await realpath(dirname(target)); }
+    catch { throw new BrowserError('FILE_ACCESS_DENIED', 'Artifact directories must not traverse symlinks.'); }
+    if (!within(root, parentReal)) throw new BrowserError('FILE_ACCESS_DENIED', 'Artifact directories must not traverse symlinks.');
+    let stat;
+    try { stat = await lstat(target); }
+    catch { throw new BrowserError('FILE_ACCESS_DENIED', 'Artifact file does not exist or cannot be accessed.'); }
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new BrowserError('FILE_ACCESS_DENIED', 'Artifact path must be a regular file, not a symlink.');
+    if (process.platform !== 'win32') await chmod(target, 0o600);
   }
   async write(data: string | Buffer, filename: string | undefined, extension: string): Promise<string> {
     const path = await this.outputPath(filename ?? `${randomUUID()}.${extension}`);

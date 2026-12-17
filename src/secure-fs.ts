@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 /** Owner read/write only (`rw-------`) on POSIX filesystems. */
 export const OWNER_ONLY_FILE_MODE = 0o600;
+/** Owner read/write/execute only (`rwx------`) on POSIX filesystems. */
+export const OWNER_ONLY_DIR_MODE = 0o700;
 
 function chmodBestEffortSync(filePath: string, mode = OWNER_ONLY_FILE_MODE): void {
   if (process.platform === 'win32') return;
   try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return;
     chmodSync(filePath, mode);
   } catch {
     // Best-effort: target file may not exist yet (e.g. SQLite -wal/-shm) or filesystem may not support POSIX chmod.
@@ -19,7 +23,7 @@ function chmodBestEffortSync(filePath: string, mode = OWNER_ONLY_FILE_MODE): voi
  * permissions on POSIX systems, then renames into place.
  */
 export function writeSecureFileSync(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true });
+  mkdirSync(dirname(filePath), { recursive: true, mode: OWNER_ONLY_DIR_MODE });
   const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   try {
     writeFileSync(tmp, content, { encoding: 'utf8', mode: OWNER_ONLY_FILE_MODE });

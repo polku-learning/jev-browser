@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
 import type { SafetyPolicy, StorageStateFreshness } from './safety-policy-core.js';
@@ -42,7 +42,10 @@ export function loadSafetyPolicyFile(path: string): SafetyPolicy {
 /** Checks whether a saved Playwright storageState file exists and is within the configured TTL. */
 export function checkStorageStateFreshness(path: string, ttlMs: number): StorageStateFreshness {
   try {
-    const st = statSync(path);
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { path, exists: false, fresh: false, ttlMs };
+    }
     const ageMs = Math.max(0, Date.now() - st.mtimeMs);
     return { path, exists: true, fresh: ageMs <= ttlMs, ageMs: Math.round(ageMs), ttlMs };
   } catch {

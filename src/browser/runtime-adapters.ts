@@ -6,6 +6,7 @@ import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
 export interface FileAccessLike {
   input(path: string): Promise<string>;
   outputPath(filename: string): Promise<string>;
+  finalize(path: string): Promise<void>;
   write(data: string | Buffer, filename: string | undefined, extension: string): Promise<string>;
 }
 
@@ -52,5 +53,5 @@ export function unavailableFileAccess(): FileAccessLike {
   const deny = async (): Promise<never> => {
     throw new BrowserError('FILE_ACCESS_DENIED', 'Local file access is not available in the Workers runtime.');
   };
-  return { input: deny, outputPath: deny, write: deny };
+  return { input: deny, outputPath: deny, finalize: deny, write: deny };
 }

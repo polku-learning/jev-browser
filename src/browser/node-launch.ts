@@ -40,14 +40,15 @@ export async function launchBrowser<T>(
     open().catch(error => {
       throw launchError(error, name);
     });
-  if (typeof options.storageState === 'string' && options.storageStateTtlMs !== undefined) {
-    const check = checkStorageStateFreshness(options.storageState, options.storageStateTtlMs);
+  const effectiveStorageState = options.storageState ?? options.contextOptions?.storageState;
+  if (typeof effectiveStorageState === 'string' && options.storageStateTtlMs !== undefined) {
+    const check = checkStorageStateFreshness(effectiveStorageState, options.storageStateTtlMs);
     if (!check.fresh) {
       throw new BrowserError(
         'CONFIG',
         check.exists
           ? `Saved storageState expired (age ${check.ageMs} ms > TTL ${check.ttlMs} ms): ${check.path}`
-          : `Saved storageState file not found: ${check.path}`,
+          : `Saved storageState file not found or not a regular file: ${check.path}`,
       );
     }
   }
@@ -58,7 +59,7 @@ export async function launchBrowser<T>(
   };
   const contextOptions = {
     ...options.contextOptions,
-    ...(options.storageState ? { storageState: options.storageState } : {}),
+    ...(effectiveStorageState !== undefined ? { storageState: effectiveStorageState } : {}),
   };
   if (options.userDataDir) {
     const context = await start(() =>

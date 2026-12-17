@@ -166,7 +166,7 @@ export class NativeBrowser extends BrowserEvents {
         const d = (c.id !== undefined ? this.downloads.find(entry => entry.id === c.id) : selected[c.index!])?.download; if (!d) throw new BrowserError('INVALID_ARGUMENT', 'Download id or index is not present.');
         if (c.action === 'cancel') { await d.cancel(); return { status: 'cancelled' }; }
         // Never trust a server-provided suggested filename as a path.
-        const path = await this.files.outputPath(c.filename ?? `${randomUUID()}.download`); await d.saveAs(path); return { path };
+        const path = await this.files.outputPath(c.filename ?? `${randomUUID()}.download`); await d.saveAs(path); await this.files.finalize(path); return { path };
       }
       case 'take_screenshot': {
         const target = c.target || c.ref ? await this.target(c) : page;
@@ -210,7 +210,7 @@ export class NativeBrowser extends BrowserEvents {
       case 'trace': {
         if (c.action === 'start') { await this.context.tracing.start({ screenshots: true, snapshots: true, sources: false }); this.traceStarted = true; return { status: 'recording' }; }
         if (!this.traceStarted) throw new BrowserError('NO_TRACE', 'This session did not start a trace.');
-        const path = await this.files.outputPath(c.filename ?? `${randomUUID()}.zip`); await this.context.tracing.stop({ path }); this.traceStarted = false; return { path };
+        const path = await this.files.outputPath(c.filename ?? `${randomUUID()}.zip`); await this.context.tracing.stop({ path }); this.traceStarted = false; await this.files.finalize(path); return { path };
       }
       case 'route': {
         const previous = this.routes.get(c.pattern); if (previous) { await this.context.unroute(c.pattern, previous); this.routes.delete(c.pattern); }
