@@ -157,3 +157,53 @@ test('captureDialogs also holds caller-opened file choosers',async t=>{
  assert.equal((await core.native({command:'file_upload',paths:[path]})).count,1);
  await core.close();assert.equal(page.listenerCount('filechooser'),0);
 });
+
+test('borrowed Page captures file choosers reliably across repeated direct, label, indirect, and mouse clicks',async t=>{
+ const {core,page}=await fixture(t);
+ await page.setContent(`
+  <label id="lbl" for="f">Choose file</label>
+  <input type="file" id="f">
+  <button id="btn" type="button" onclick="document.getElementById('f').click()">Upload</button>
+ `);
+ const triggers=[
+  {name:'direct',run:()=>core.native({command:'click',target:'#f'})},
+  {name:'label',run:()=>core.native({command:'click',target:'#lbl'})},
+  {name:'button',run:()=>core.native({command:'click',target:'#btn'})},
+  {name:'mouse',run:async()=>{
+   const box=await page.locator('#btn').boundingBox();
+   assert.ok(box);
+   await core.native({command:'mouse',action:'click',x:box.x+box.width/2,y:box.y+box.height/2});
+  }},
+ ];
+ for(let round=0;round<5;round++){
+  for(const trigger of triggers){
+   const filename=`${trigger.name}-${round}.txt`;
+   const path=join(root,filename);await writeFile(path,filename);
+   await trigger.run();
+   assert.equal(page.listenerCount('filechooser'),0,`listener leaked after ${trigger.name} round ${round}`);
+   const uploaded=await core.native({command:'file_upload',paths:[path]});
+   assert.equal(uploaded.count,1);
+   assert.equal(page.listenerCount('filechooser'),0);
+   assert.equal(await page.locator('#f').evaluate(e=>e.files[0]?.name),filename);
+  }
+ }
+ // Caller-initiated click while idle still bypasses Jev.
+ const own=page.waitForEvent('filechooser');await page.click('#f');await own;
+ const idlePath=join(root,'idle.txt');await writeFile(idlePath,'idle');
+ await assert.rejects(core.native({command:'file_upload',paths:[idlePath]}),{code:'NO_FILE_CHOOSER'});
+ assert.equal(page.listenerCount('filechooser'),0);
+});
+
+test('a prevented file input click completes within the bounded drain timeout and detaches listeners',async t=>{
+ const {core,page}=await fixture(t);
+ await page.setContent('<input type="file" id="f" onclick="event.preventDefault()">');
+ const started=performance.now();
+ await core.native({command:'click',target:'#f'},{timeoutMs:5000});
+ const elapsed=performance.now()-started;
+ assert.ok(elapsed<2000,`expected bounded drain, took ${Math.round(elapsed)}ms`);
+ assert.equal(page.listenerCount('filechooser'),0);
+ const path=join(root,'prevented.txt');await writeFile(path,'prevented');
+ await assert.rejects(core.native({command:'file_upload',paths:[path]}),{code:'NO_FILE_CHOOSER'});
+ assert.equal(page.listenerCount('filechooser'),0);
+});
+

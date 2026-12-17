@@ -20,7 +20,9 @@ export interface NativeHost {
   validateURL(url: string): Promise<string>;
 }
 type ActionOutcome = { status: 'executed' } | { status: 'dialog'; dialog: BrowserDialog };
+type ChooserDrainMode = 'none' | 'barrier' | 'direct';
 interface TrackedPage { id: number; navigation: number; chooser?: FileChooser; holdDialogs(hold: boolean): void; detach(): void }
+const CHOOSER_DRAIN_TIMEOUT_MS = 250;
 const push = <T>(entries: T[], entry: T, limit: number) => { entries.push(entry); if (entries.length > limit) entries.shift(); };
 /** Mechanical browser operations. The shared core supplies locking, authorization and reference identity. */
 export class BrowserEvents {
@@ -38,6 +40,9 @@ export class BrowserEvents {
   private dialogPage?: Page;
   private dialogPageId?: number;
   protected dialogNotice?: () => void;
+  private chooserNotice?: () => void;
+  private chooserWaitPage?: Page;
+  private chooserDrain: ChooserDrainMode = 'none';
   protected pendingAction?: Promise<void>;
   protected traceStarted = false;
   private operating = false;
@@ -88,20 +93,81 @@ export class BrowserEvents {
       if (entry) entry.failure = r.failure()?.errorText ?? 'failed';
     };
     const onDownload = (d: Download) => push(this.downloads, { id: ++this.downloadCount, pageId: tracked.id, navigation: tracked.navigation, download: d }, 100);
-    const onDialog = (d: Dialog) => { this.dialog = d; this.dialogId++; this.dialogPage = page; this.dialogPageId = tracked.id; this.dialogNotice?.(); };
-    const onChooser = (c: FileChooser) => { tracked.chooser = c; };
+    const onDialog = (d: Dialog) => { this.dialog = d; this.dialogId++; this.dialogPage = page; this.dialogPageId = tracked.id; this.dialogNotice?.(); this.notifyChooserWaiter(); };
+    const onChooser = (c: FileChooser) => { tracked.chooser = c; this.notifyChooserWaiter(page); };
     // A chooser belongs to the document that opened it; downloads record which main-frame navigation they came from.
-    const onNavigation = (frame: Frame) => { if (frame === page.mainFrame()) { tracked.navigation++; tracked.chooser = undefined; } };
-    const onClose = () => { tracked.detach(); this.tracked.delete(page); };
+    const onNavigation = (frame: Frame) => { if (frame === page.mainFrame()) { tracked.navigation++; tracked.chooser = undefined; this.notifyChooserWaiter(page); } };
+    const onClose = () => { this.notifyChooserWaiter(page); tracked.detach(); this.tracked.delete(page); };
     page.on('console', onConsole); page.on('pageerror', onError); page.on('request', onRequest); page.on('response', onResponse); page.on('requestfailed', onRequestFailed); page.on('download', onDownload); page.on('framenavigated', onNavigation); page.on('close', onClose);
     tracked.holdDialogs(this.holdsDialogs());
     this.tracked.set(page, tracked);
   }
   private holdsDialogs(): boolean { return this.config.captureDialogs === true || this.operating; }
+  private notifyChooserWaiter(page?: Page): void {
+    if (!this.chooserNotice) return;
+    if (page === undefined || page === this.chooserWaitPage) this.chooserNotice();
+  }
+  protected noteChooserTrigger(direct: boolean): void {
+    if (direct) this.chooserDrain = 'direct';
+    else if (this.chooserDrain === 'none') this.chooserDrain = 'barrier';
+  }
   /** Borrowed Pages keep Playwright's default dialog and file chooser handling outside Jev operations unless captureDialogs is set. */
-  operate(active: boolean): void {
-    this.operating = active;
+  beginOperate(): void {
+    this.chooserDrain = 'none';
+    this.operating = true;
     for (const tracked of this.tracked.values()) tracked.holdDialogs(this.holdsDialogs());
+  }
+  /** Drains pending asynchronous filechooser delivery on borrowed pages before detaching listeners. */
+  async finishOperate(options: { signal?: AbortSignal; deadline?: number } = {}): Promise<void> {
+    const mode = this.chooserDrain;
+    this.chooserDrain = 'none';
+    try {
+      if (this.config.captureDialogs !== true && mode !== 'none') {
+        await this.drainChooser(mode, options.signal, options.deadline);
+      }
+    } finally {
+      this.operating = false;
+      for (const tracked of this.tracked.values()) tracked.holdDialogs(this.holdsDialogs());
+    }
+  }
+  private async drainChooser(mode: Exclude<ChooserDrainMode, 'none'>, signal?: AbortSignal, deadline?: number): Promise<void> {
+    const page = this.host.page();
+    const tracked = this.tracked.get(page);
+    if (!tracked || tracked.chooser || this.dialog || this.pendingAction || page.isClosed() || signal?.aborted) return;
+    const remaining = deadline !== undefined ? Math.max(0, Math.ceil(deadline - performance.now())) : CHOOSER_DRAIN_TIMEOUT_MS;
+    const waitMs = Math.min(CHOOSER_DRAIN_TIMEOUT_MS, remaining);
+    if (waitMs <= 0) return;
+    const barrier = mode === 'barrier'
+      ? page.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+        .then(() => (tracked.chooser || this.dialog || page.isClosed() || signal?.aborted ? undefined : page.evaluate(() => undefined)))
+        .catch(() => undefined)
+      : undefined;
+    await this.waitForChooserSignal(page, waitMs, signal, barrier);
+  }
+  private waitForChooserSignal(page: Page, waitMs: number, signal?: AbortSignal, barrier?: Promise<unknown>): Promise<void> {
+    return new Promise<void>(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (this.chooserNotice === done) {
+          this.chooserNotice = undefined;
+          this.chooserWaitPage = undefined;
+        }
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      this.chooserWaitPage = page;
+      this.chooserNotice = done;
+      if (signal) {
+        if (signal.aborted) { done(); return; }
+        signal.addEventListener('abort', done, { once: true });
+      }
+      timer = setTimeout(done, waitMs);
+      if (barrier) void barrier.then(done, done);
+    });
   }
   protected pageId(page: Page = this.host.page()): number | undefined { return this.tracked.get(page)?.id; }
   /** Telemetry for the selected tab, or for every tab; clearing removes only what was selected. */
@@ -167,6 +233,7 @@ export class BrowserEvents {
     return this.host.resolve(target, args.frame);
   }
   async dispose(): Promise<void> {
+    this.notifyChooserWaiter();
     this.context.off('page', this.onPage);
     if (this.dialog) { await this.dialog.dismiss().catch(() => undefined); this.dialog = undefined; }
     await this.pendingAction?.catch(() => undefined); this.pendingAction = undefined;
