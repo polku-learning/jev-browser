@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { BrowserContext, BrowserContextOptions, Page } from 'playwright-core';
 import { JevBrowser } from '../browser.js';
 import { hasNetworkOrGpuPolicy, installContextNetworkPolicies } from '../browser/launch-and-policy.js';

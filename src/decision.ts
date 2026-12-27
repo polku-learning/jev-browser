@@ -26,9 +26,14 @@ export interface DecisionResult {
   usage?: DecisionUsage;
   elapsedMs?: number;
 }
+export interface PreparedDecisionRequest {
+  request: DecisionRequest;
+  finalize(result: DecisionResult): DecisionResult;
+}
 /** A small test seam, not a model router. Production uses JevDecisionEngine. */
 export interface DecisionEngine {
   decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult>;
+  prepareRequest?(request: DecisionRequest): PreparedDecisionRequest;
 }
 export interface JevOptions {
   /** Decision provider: 'jev' (System One / Workers AI Clef) or 'openai' (OpenAI-compatible Chat Completions). */
@@ -165,6 +170,8 @@ export class JevDecisionEngine implements DecisionEngine {
       raw = await client.systemOne(wireDecisionRequest(request), { signal: options.signal, retry: { maxRetries: options.maxRetries ?? 0 } });
     } catch (error) {
       if (options.signal?.aborted) throw new BrowserError('CANCELLED', 'Jev decision cancelled.', { cause: error });
+      if (error instanceof BrowserError) throw error;
+      if (error instanceof Error && error.cause instanceof BrowserError) throw error.cause;
       const status = typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number' ? error.status : undefined;
       // Hosted Jev limits input tokens, not bytes, so a request under DECISION_REQUEST_BYTES can still be too large.
       if (status === 400 && tokenLimitRejection(error))
