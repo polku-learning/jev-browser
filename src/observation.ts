@@ -5,7 +5,7 @@ import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty }
 import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
 import { sameRouteIdentity } from './url-identity.js';
 import type * as DOM from './dom.js';
-import { withDomRuntime } from './dom-runtime.js';
+import { withDomRuntime, type DomRuntimeHandle } from './dom-runtime.js';
 
 export function publicURL(value: string): string {
   return sanitizePublicUrl(value);
@@ -431,26 +431,17 @@ export async function semanticWithinScope(ref:{frame:Frame;handle:ElementHandle<
   }finally{await Promise.allSettled(roots.map(root=>root.dispose()));}
 }
 
-/** Run a JevDOM expression in a frame, ensuring the bundle is installed and skipping detached child frames. */
+/** Run a JevDOM callback in a frame via the isolated JSHandle runtime, skipping detached child frames. */
 export async function runJevDomInFrame<R>(
   page: Page,
   frame: Frame,
-  expression: string,
-  arg?: unknown,
+  fn: (dom: DomRuntimeHandle) => Promise<R>,
   signal?: AbortSignal,
 ): Promise<R | undefined> {
   signal?.throwIfAborted();
   if (frame !== page.mainFrame() && frame.isDetached()) return undefined;
   try {
-    const frameURL = frame.url();
-    if (installedFrames.get(frame) !== frameURL) await ensureDom(frame);
-    const call = domCallOrNull<{ ok: true; value: R } | null>('arg', `return { ok: true, value: (${expression}) };`);
-    let result = await frame.evaluate(call, arg);
-    if (result === null) {
-      await installDom(frame);
-      result = await frame.evaluate(call, arg);
-    }
-    return result?.value;
+    return await withDomRuntime(frame, fn, signal);
   } catch (error) {
     signal?.throwIfAborted();
     if (
