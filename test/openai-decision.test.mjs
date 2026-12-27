@@ -288,7 +288,7 @@ test('OpenAIDecisionEngine.prepareRequest compacts before decideFrontier chunkin
       criteria: { advance: 'adv', commit: 'com', forbidden: 'forb' },
     };
   }
-  const req = { state: { task: 'dense', empty: '', flag: false, list: [], actions: criteria }, questions };
+  const req = { state: { task: 'dense', empty: '', disabled: false, flag: false, list: [], actions: criteria }, questions };
 
   const usage = emptyDecisionUsage();
   const frontierRes = await decideFrontier(eng, req, { signal: new AbortController().signal, usage, maxRequests: 1 });
@@ -305,7 +305,8 @@ test('OpenAIDecisionEngine.prepareRequest compacts before decideFrontier chunkin
   assert.deepEqual(Object.keys(seenPayloads[0].questions), ['action', 'action_effect']);
   assert.equal(Object.hasOwn(seenPayloads[0].state, 'actions'), false);
   assert.equal(Object.hasOwn(seenPayloads[0].state, 'empty'), false);
-  assert.equal(Object.hasOwn(seenPayloads[0].state, 'flag'), false);
+  assert.equal(Object.hasOwn(seenPayloads[0].state, 'disabled'), false);
+  assert.equal(seenPayloads[0].state.flag, false);
 });
 
 function buildDenseFormHtml(buttonCount) {
