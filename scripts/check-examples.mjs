@@ -45,7 +45,7 @@ execFileSync(
     '--target',
     'ES2022',
     '--lib',
-    'ES2022,DOM,ESNext.Disposable',
+    'ES2022,DOM',
     '--types',
     'node',
     '--skipLibCheck',
