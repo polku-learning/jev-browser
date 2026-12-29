@@ -1,3 +1,4 @@
+import { redactString } from './redact.js';
 import type { SemanticLocatorSpec, TrajectoryRecord, TrajectoryStep } from './trajectory.js';
 
 export interface PlaywrightCodegenOptions {
@@ -14,13 +15,13 @@ const quote = (s: string) => JSON.stringify(s);
 function locatorExpression(spec: SemanticLocatorSpec): string {
   const framePrefix = spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
   if (spec.role && spec.name) {
-    return `${framePrefix}.getByRole(${quote(spec.role)}, { name: ${quote(spec.name)}, exact: true })`;
+    return `${framePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
   }
   if (spec.fieldName) {
-    return `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(spec.fieldName)}]`)})`;
+    return `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(redactString(spec.fieldName))}]`)})`;
   }
   if (spec.name) {
-    return `${framePrefix}.getByLabel(${quote(spec.name)}, { exact: true })`;
+    return `${framePrefix}.getByLabel(${quote(redactString(spec.name))}, { exact: true })`;
   }
   return `${framePrefix}.locator(${quote(spec.tag)})`;
 }
@@ -76,13 +77,13 @@ function stepToLine(step: TrajectoryStep, valuesVar: string, helperName: string)
     case 'check': return `await ${loc}.check();`;
     case 'uncheck': return `await ${loc}.uncheck();`;
     case 'fill': return `await ${loc}.fill(${valueExpression(stepValueKey(step), valuesVar, helperName)});`;
-    case 'press': return `await ${loc}.press(${quote(step.key ?? 'Enter')});`;
+    case 'press': return `await ${loc}.press(${quote(redactString(step.key ?? 'Enter'))});`;
     case 'select': {
       if (step.options?.length) {
-        return `await ${loc}.selectOption(${JSON.stringify(step.options.map(o => ({ label: o.label })))});`;
+        return `await ${loc}.selectOption(${JSON.stringify(step.options.map(o => ({ label: redactString(o.label) })))});`;
       }
       if (step.option) {
-        return `await ${loc}.selectOption({ label: ${quote(step.option.label)} });`;
+        return `await ${loc}.selectOption({ label: ${quote(redactString(step.option.label))} });`;
       }
       return `await ${loc}.selectOption(${valueExpression(stepValueKey(step), valuesVar, helperName)});`;
     }
@@ -105,7 +106,7 @@ export function exportPlaywrightCode(record: TrajectoryRecord, options: Playwrig
     return lines.join('\n') + (lines.length ? '\n' : '');
   }
 
-  const testName = options.testName ?? record.instruction;
+  const testName = redactString(options.testName ?? record.instruction);
   const valueKeys = record.steps.map(stepValueKey).filter((key): key is string => key !== undefined);
   const usesValues = valueKeys.length > 0;
   const usesPointerValues = valueKeys.some(key => key.startsWith('/'));
@@ -116,7 +117,7 @@ export function exportPlaywrightCode(record: TrajectoryRecord, options: Playwrig
     '',
     ...(usesPointerValues ? renderPointerHelper(helperName) : []),
     `// Ejected from jev-browser trajectory (${record.key.slice(0, 12)})`,
-    `// Start route: ${record.startRoute}`,
+    `// Start route: ${redactString(record.startRoute)}`,
     `test(${quote(testName)}, async (${usesPage ? '{ page }' : ''}) => {`,
     ...(usesValues ? [`  const ${valuesVar}: Record<string, unknown> = {}; // Supply your test inputs here`] : []),
     body,

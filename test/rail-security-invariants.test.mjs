@@ -80,6 +80,9 @@ describe('Security & fail-closed invariant rails', () => {
     const secrets = [
       'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
       'bearer lower_case_bearer_token_123456',
+      'Authorization: Token drf_secret_token_987654321',
+      'authorization: token lower_token_value_123456',
+      'Proxy-Authorization: Token proxy_tok_12345678',
       'Basic dXNlcjpwYXNzMTIzNDU2',
       'basic YWRtaW46c2VjcmV0==',
       'sk-proj-abc123DEF456ghi789JKL012',
@@ -103,19 +106,22 @@ describe('Security & fail-closed invariant rails', () => {
       assert.equal(redactString(out), out, 'redactString must be idempotent');
     }
 
-    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main';
+    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&id_token=idt1&refresh_token=rft1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main#access_token=ft1&id_token=fid1&refresh_token=frf1&state=ok';
     const redactedUrl = redactString(urlWithCreds);
-    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1']) {
+    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=idt1', '=rft1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1', '=ft1', '=fid1', '=frf1']) {
       assert.equal(redactedUrl.includes(leaked), false, `URL secret leaked: ${leaked} in ${redactedUrl}`);
     }
     assert.ok(redactedUrl.includes('tab=main'));
+    assert.ok(redactedUrl.includes('state=ok'));
+    assert.equal(redactString('Token verification succeeded'), 'Token verification succeeded');
     assert.equal(redactString(redactedUrl), redactedUrl, 'URL redaction must be idempotent');
 
     const sensitiveKeys = [
       'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
       'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
-      'client_secret', 'clientSecret', 'access_token', 'accessToken',
-      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+      'client_secret', 'clientSecret', 'token', 'session_token', 'sessionToken',
+      'id_token', 'idToken', 'auth_token', 'authToken', 'x_csrf_token', 'xCsrfToken', 'x-csrf-token',
+      'access_token', 'accessToken', 'refresh_token', 'refreshToken', 'private_key', 'privateKey',
     ];
     const obj = { benign: 'keep-me', 'set-cookie': ['sid=abc123; HttpOnly'] };
     for (const k of sensitiveKeys) {

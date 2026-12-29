@@ -8,6 +8,7 @@ installNodeRuntime();
 import { publicURL } from './observation.js';
 import { executeCommand, parseCommand } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
+import { redactSecrets } from './redact.js';
 import type { BrowserLaunchOptions } from './types.js';
 import { requireCapability, type Capability } from './capabilities.js';
 
@@ -72,7 +73,7 @@ process.once('message', async (input: Start) => {
           'cache-control': 'no-store',
           ...(closeConnection ? { connection: 'close' } : {}),
         });
-        res.end(JSON.stringify(value));
+        res.end(JSON.stringify(redactSecrets(value)));
       };
       if (req.headers.origin) { respond(403, { ok: false, error: { code: 'ORIGIN_DENIED', message: 'Browser-origin requests are not accepted.' } }); return; }
       const supplied = Buffer.from(req.headers.authorization ?? ''), expected = Buffer.from(`Bearer ${token}`);
@@ -122,7 +123,7 @@ process.once('message', async (input: Start) => {
     touch();
     process.send?.({ ready: true, ...(core.screenOnly ? { screenOnly: true } : { url: publicURL(core.page.url()) }) });
   } catch (error) {
-    if (!shutdownRequested) process.send?.({ error: publicError(error) });
+    if (!shutdownRequested) process.send?.({ error: redactSecrets(publicError(error)) });
     await close(); process.exitCode = 1;
   }
 });
