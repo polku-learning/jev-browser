@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/index.js';
+
+test('concurrent cross-process SQLite opens succeed without SQLITE_BUSY', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-sqlite-race-'));
+  let cache;
+  let traj;
+  t.after(async () => {
+    await Promise.all([cache?.close(), traj?.close()]);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+  });
+  const dbPath = join(dir, 'concurrent.sqlite');
+  const distIndex = new URL('../dist/index.js', import.meta.url).href;
+  const script = `
+    import { SqliteDecisionCache, SqliteTrajectoryStore } from ${JSON.stringify(distIndex)};
+    const id = process.argv[1];
+    const cache = new SqliteDecisionCache(${JSON.stringify(dbPath)});
+    const traj = new SqliteTrajectoryStore(${JSON.stringify(dbPath)});
+    try {
+      await Promise.all([
+        cache.set('k-' + id, { answers: { a: { choice: id, confidence: 0.9 } }, model: 'm' }),
+        traj.set('t-' + id, { version: 1, key: 't-' + id, instruction: 'i-' + id, startRoute: 'http://localhost:<port>/', steps: [], recordedAt: '2026-12-01T00:00:00Z' }),
+      ]);
+      const [c, tr] = await Promise.all([cache.get('k-' + id), traj.get('t-' + id)]);
+      if (c?.answers?.a?.choice !== id || tr?.instruction !== 'i-' + id) process.exit(2);
+    } finally {
+      await Promise.all([cache.close(), traj.close()]);
+    }
+  `;
+  const workers = Array.from({ length: 6 }, (_, i) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, String(i)], {
+      env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', code => resolve({ i, code, stderr }));
+  }));
+  const results = await Promise.all(workers);
+  for (const r of results) {
+    assert.equal(r.code, 0, `worker ${r.i} failed: ${r.stderr}`);
+    assert.ok(!r.stderr.includes('SQLITE_BUSY'), `worker ${r.i} hit SQLITE_BUSY: ${r.stderr}`);
+  }
+  cache = new SqliteDecisionCache(dbPath);
+  traj = new SqliteTrajectoryStore(dbPath);
+  assert.equal(await cache.count(), 6);
+  assert.equal(await traj.count(), 6);
+});
