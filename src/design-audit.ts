@@ -29,6 +29,9 @@ export interface DesignAuditSnapshot {
     warnings: number;
     horizontalOverflowPx: number;
     byKind: Record<string, number>;
+    scannedElements: number;
+    totalIssues: number;
+    issuesTruncated: boolean;
   };
   issues: DesignIssue[];
 }
@@ -53,7 +56,12 @@ export interface DesignAuditOptions {
 
 async function auditCurrentView(page: Page, colorScheme: string, maxIssues: number): Promise<DesignAuditSnapshot> {
   return page.evaluate(({ scheme, limit }) => {
-    const issues: DesignIssue[] = [];
+    const byKind: Record<string, number> = {};
+    let errors = 0;
+    let warnings = 0;
+    let totalIssues = 0;
+    const errorSamples: DesignIssue[] = [];
+    const warningSamples: DesignIssue[] = [];
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const isMobile = vw <= 480;
@@ -116,15 +124,22 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
     };
 
     const push = (issue: DesignIssue) => {
-      if (issues.length < limit) issues.push(issue);
+      totalIssues++;
+      byKind[issue.kind] = (byKind[issue.kind] ?? 0) + 1;
+      if (issue.severity === 'error') {
+        errors++;
+        if (errorSamples.length < limit) errorSamples.push(issue);
+      } else {
+        warnings++;
+        if (warningSamples.length < limit) warningSamples.push(issue);
+      }
     };
 
     const docOverflow = Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth));
-    const allElements = Array.from(document.querySelectorAll('*')).slice(0, 800);
+    const allElements = Array.from(document.querySelectorAll('*'));
     const interactiveRects: Array<{ el: Element; sel: string; rect: DOMRect }> = [];
 
     for (const el of allElements) {
-      if (issues.length >= limit) break;
       const tag = el.tagName;
       if (['SCRIPT', 'STYLE', 'META', 'LINK', 'HEAD', 'TITLE', 'NOSCRIPT', 'BR', 'HR', 'SVG', 'PATH'].includes(tag)) continue;
       const style = window.getComputedStyle(el);
@@ -238,7 +253,6 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
     });
     if (stickyEls.length) {
       for (const item of interactiveRects) {
-        if (issues.length >= limit) break;
         if (stickyEls.some(s => s !== item.el && s.contains(item.el))) continue;
         const cx = item.rect.left + item.rect.width / 2;
         const cy = item.rect.top + item.rect.height / 2;
@@ -262,7 +276,6 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
     // 6c. Reduced-motion check when prefers-reduced-motion: reduce is active
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
       for (const el of allElements) {
-        if (issues.length >= limit) break;
         const st = window.getComputedStyle(el);
         if (st.display === "none" || st.visibility === "hidden") continue;
         const animName = st.animationName;
@@ -279,9 +292,8 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
     }
 
-    // 7. Pairwise overlap among interactive controls (skip ancestor/descendant)
-    for (let i = 0; i < interactiveRects.length && issues.length < limit; i++) {
-      for (let j = i + 1; j < interactiveRects.length && issues.length < limit; j++) {
+    for (let i = 0; i < interactiveRects.length; i++) {
+      for (let j = i + 1; j < interactiveRects.length; j++) {
         const a = interactiveRects[i]!;
         const b = interactiveRects[j]!;
         if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
@@ -298,21 +310,24 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
     }
 
-    const byKind: Record<string, number> = {};
-    let errors = 0;
-    let warnings = 0;
-    for (const item of issues) {
-      byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
-      if (item.severity === 'error') errors++;
-      else warnings++;
-    }
+    const issues = errorSamples.length >= limit
+      ? errorSamples.slice(0, limit)
+      : [...errorSamples, ...warningSamples.slice(0, limit - errorSamples.length)];
     const score = Math.max(0, 100 - errors * 15 - warnings * 5);
     return {
       viewport: { width: vw, height: vh },
       colorScheme: scheme,
       passed: errors === 0,
       score,
-      summary: { errors, warnings, horizontalOverflowPx: docOverflow, byKind },
+      summary: {
+        errors,
+        warnings,
+        horizontalOverflowPx: docOverflow,
+        byKind,
+        scannedElements: allElements.length,
+        totalIssues,
+        issuesTruncated: totalIssues > issues.length,
+      },
       issues,
     };
   }, { scheme: colorScheme, limit: maxIssues });
@@ -343,16 +358,32 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
         await page.evaluate(y => window.scrollTo(0, y), Math.min(240, maxScroll));
         await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
         const scrolledRun = await auditCurrentView(page, scheme, maxIssues);
-        // Merge any new sticky_occlusion issues found after scroll into the primary run
-        const seen = new Set(runs[0]!.issues.map(i => `${i.kind}:${i.selector}`));
+        const primary = runs[0]!;
+        const seen = new Set(primary.issues.map(i => `${i.kind}:${i.selector}`));
+        const addedErrors: DesignIssue[] = [];
         for (const issue of scrolledRun.issues) {
           if (issue.kind === 'sticky_occlusion' && !seen.has(`${issue.kind}:${issue.selector}`)) {
-            runs[0]!.issues.push(issue);
-            runs[0]!.summary.errors++;
-            runs[0]!.summary.byKind[issue.kind] = (runs[0]!.summary.byKind[issue.kind] ?? 0) + 1;
-            runs[0]!.passed = false;
-            runs[0]!.score = Math.max(0, runs[0]!.score - 15);
+            seen.add(`${issue.kind}:${issue.selector}`);
+            addedErrors.push(issue);
           }
+        }
+        const extraUnseenSticky = Math.max(
+          0,
+          (scrolledRun.summary.byKind.sticky_occlusion ?? 0) - (primary.summary.byKind.sticky_occlusion ?? 0) - addedErrors.length,
+        );
+        const totalAdded = addedErrors.length + extraUnseenSticky;
+        if (totalAdded > 0) {
+          primary.summary.errors += totalAdded;
+          primary.summary.totalIssues += totalAdded;
+          primary.summary.byKind.sticky_occlusion = (primary.summary.byKind.sticky_occlusion ?? 0) + totalAdded;
+          primary.passed = false;
+          primary.score = Math.max(0, 100 - primary.summary.errors * 15 - primary.summary.warnings * 5);
+          const mergedErrors = [...primary.issues.filter(i => i.severity === 'error'), ...addedErrors];
+          const existingWarnings = primary.issues.filter(i => i.severity !== 'error');
+          primary.issues = mergedErrors.length >= maxIssues
+            ? mergedErrors.slice(0, maxIssues)
+            : [...mergedErrors, ...existingWarnings.slice(0, maxIssues - mergedErrors.length)];
+          primary.summary.issuesTruncated = primary.summary.totalIssues > primary.issues.length;
         }
       }
     } finally {

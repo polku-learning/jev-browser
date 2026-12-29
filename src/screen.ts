@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Frame, Page, Request } from 'playwright-core';
+import type { Page } from 'playwright-core';
 import { z } from 'zod';
 import { getNodeRuntime, type FileAccessLike } from './browser/runtime-adapters.js';
 import { BrowserError } from './errors.js';
+import { trackPage, waitForPendingPopups, waitForPopupNavigation, type Tracking } from './screen-tracking.js';
 import type { BrowserLaunchOptions, OperationContext } from './types.js';
 import { version } from './version.js';
 
@@ -64,7 +65,6 @@ export interface ScreenResult {
 export type ScreenFailureReason = 'timeout' | 'cancelled' | 'navigation' | 'page-closed' | 'page-crashed' | 'dialog' | 'unknown';
 type ViewportGeometry = { width: number; height: number; scale: number; offsetX: number; offsetY: number; scrollX: number; scrollY: number };
 type Observation = { id: string; page: Page; generation: number; viewport: ScreenResult['viewport']; configured: ReturnType<Page['viewportSize']>; geometry: ViewportGeometry };
-type Tracking = { page: Page; generation: number; navigations: Set<Request>; waiters: Set<() => void>; interrupt?: AbortController; popup?: Page; fileChooser?: boolean; crashed?: boolean; detach: () => void };
 /** A native dialog opened during a capture; the failure path reports it as SCREEN_FAILED reason dialog. */
 class CaptureDialog extends Error { override name = 'CaptureDialog'; }
 /** With follow, a popup tab opened during a capture; the capture is retaken on that tab. */
@@ -176,6 +176,8 @@ export class ScreenController {
   private journal?: Promise<string>;
   /** Followed tabs and the page that opened each, so a closed tab returns observation to its opener. */
   private readonly openers = new WeakMap<Page, Page>();
+  /** Tabs switched early via context.on('page') before page.on('popup') confirmed initial navigation. */
+  private readonly pendingInitialNav = new WeakMap<Page, Page>();
   /** A page switch not yet shown by a successful result, e.g. one reported only by a STALE_SCREEN refusal. */
   private unreported?: ScreenResult['pageSwitched'];
   /** The journal file is created lazily, but its header reports when the session started. */
@@ -187,7 +189,8 @@ export class ScreenController {
   }
   /** Throws a capability-limit error for a popup tab, file chooser or (when recovering) held dialog. Recovery reports each once.
    * A dialog that opens while a capture runs is left for the failure path, which reports it once as SCREEN_FAILED reason dialog, then dismisses it. */
-  private async unsupported(tracking: Tracking, capturing = false): Promise<void> {
+  private async unsupported(tracking: Tracking, capturing = false, signal?: AbortSignal): Promise<void> {
+    await waitForPendingPopups(tracking, signal);
     if (capturing && this.dismissDialogs && this.dialogPending?.()) throw new CaptureDialog();
     if (capturing && this.follow && tracking.popup && !tracking.popup.isClosed()) throw new PopupOpened();
     if (this.dismissDialogs && await this.dismissDialogs())
@@ -205,12 +208,18 @@ export class ScreenController {
   }
   /** With follow: makes a popup opened by the observed page the observed page, keeping the opener open in the background,
    * or, when the observed page closed, returns to the nearest open page that opened it. Sends no input. */
-  private async switchPage(tracking: Tracking | undefined): Promise<ScreenResult['pageSwitched']> {
+  private async switchPage(tracking: Tracking | undefined, signal?: AbortSignal): Promise<ScreenResult['pageSwitched']> {
     if (!this.follow) return undefined;
+    await waitForPendingPopups(tracking, signal);
     const page = this.page(), popup = tracking?.page === page ? tracking.popup : undefined;
     if (tracking && popup) {
       tracking.popup = undefined;
-      if (!popup.isClosed()) { this.openers.set(popup, page); await this.follow(popup); return this.unreported = 'popup'; }
+      if (!popup.isClosed()) {
+        this.openers.set(popup, page);
+        if (!tracking.confirmedPopups.has(popup)) this.pendingInitialNav.set(popup, page);
+        await this.follow(popup);
+        return this.unreported = 'popup';
+      }
     }
     if (!page.isClosed()) return undefined;
     let opener = this.openers.get(page);
@@ -222,39 +231,7 @@ export class ScreenController {
   private track(page: Page): Tracking {
     if (this.tracking?.page === page) return this.tracking;
     this.tracking?.detach();
-    const tracking: Tracking = { page, generation: 0, navigations: new Set(), waiters: new Set(), detach: () => {
-      page.off('framenavigated', onNavigation); page.off('request', onRequest); page.off('requestfinished', onRequestFinished); page.off('requestfailed', onRequestFailed);
-      page.off('popup', onPopup); page.off('filechooser', onFileChooser); page.off('crash', onCrash); page.off('download', onDownload);
-    } };
-    const wake = () => { for (const waiter of tracking.waiters) waiter(); };
-    // Subframe content can change like any other page content; only a main-frame navigation replaces the observed document.
-    // A history update that keeps the URL, with no navigation request pending, leaves the same document at the same address:
-    // frameworks call history.replaceState with the current URL, e.g. on scroll. A reload keeps the URL but has a request.
-    let url = page.mainFrame().url();
-    const onNavigation = (frame: Frame) => {
-      if (frame !== page.mainFrame()) return;
-      const previous = url; url = frame.url();
-      if (url === previous && !tracking.navigations.size) return;
-      tracking.generation++; tracking.navigations.clear(); tracking.interrupt?.abort(); wake();
-    };
-    const settled = (request: Request | null) => { if (request && tracking.navigations.delete(request)) wake(); };
-    const onRequest = (request: Request) => {
-      settled(request.redirectedFrom());
-      try { if (request.isNavigationRequest() && request.frame() === page.mainFrame()) tracking.navigations.add(request); } catch { /* A subframe navigation request can precede its Frame. */ }
-    };
-    // A finished response is not yet a committed document: some engines report the body before the commit.
-    // It stays pending until framenavigated, a redirect, a download or failure, unless its status never commits.
-    const onRequestFinished = (request: Request) => {
-      if (tracking.navigations.has(request)) void request.response().then(response => { if (!response || [204,205].includes(response.status())) settled(request); }, () => settled(request));
-    };
-    const onRequestFailed = (request: Request) => settled(request);
-    const onDownload = () => { tracking.navigations.clear(); wake(); };
-    const onPopup = (popup: Page) => { tracking.popup = popup; };
-    const onFileChooser = () => { tracking.fileChooser = true; };
-    const onCrash = () => { tracking.crashed = true; };
-    page.on('framenavigated', onNavigation); page.on('request', onRequest); page.on('requestfinished', onRequestFinished); page.on('requestfailed', onRequestFailed);
-    page.on('popup', onPopup); page.on('filechooser', onFileChooser); page.on('crash', onCrash); page.on('download', onDownload);
-    return this.tracking = tracking;
+    return this.tracking = trackPage(page);
   }
   /** The latest observation, when cheap page, navigation and viewport checks still hold. */
   private current(): Observation | undefined {
@@ -266,6 +243,11 @@ export class ScreenController {
   private async settle(page: Page, tracking: Tracking, op: OperationContext): Promise<void> {
     const signal = AbortSignal.any([op.signal, AbortSignal.timeout(Math.min(op.timeoutMs, settleMs))]);
     try {
+      const opener = this.pendingInitialNav.get(page);
+      if (opener) {
+        this.pendingInitialNav.delete(page);
+        await waitForPopupNavigation(opener, page, signal);
+      }
       await new Promise<void>((resolve, reject) => {
         const finish = () => { tracking.waiters.delete(done); signal.removeEventListener('abort', abort); };
         const done = () => { if (!tracking.navigations.size) { finish(); resolve(); } };
@@ -286,15 +268,15 @@ export class ScreenController {
       for (let i=0;i<count;i++) {
         const op=operation(), signal=AbortSignal.any([op.signal,interrupt.signal]);
         if (i) await delay(interval,undefined,{signal});
-        signal.throwIfAborted();await this.unsupported(tracking,true);
+        signal.throwIfAborted();await this.unsupported(tracking,true,op.signal);
         const png=await screenshot(page,operation,signal);
         const capturedAt=new Date().toISOString(), elapsedMs=performance.now()-started;
         // A dialog blocks page evaluation, so it is noticed before the geometry is read.
-        await this.unsupported(tracking,true);
+        await this.unsupported(tracking,true,operation().signal);
         // Frames intentionally span animation and scrolling. Bind freshness to the last frame,
         // before optional file writes, without requiring constant scroll across the sequence.
         if (i === count-1) geometry=await viewportGeometry(page,{signal,timeoutMs:operation().timeoutMs});
-        await this.unsupported(tracking,true);
+        await this.unsupported(tracking,true,operation().signal);
         const size=imageSize(png);
         if (changed() || viewport && !dimensionsEqual(viewport,size))
           throw new BrowserError('STALE_SCREEN','The Page or viewport changed during capture. Look again before any input.');
@@ -308,8 +290,10 @@ export class ScreenController {
       return {frames,evidence,viewport:viewport!,geometry:geometry!};
     } catch (error) {
       // An interrupted capture is the same stale page as a navigation seen after it, whichever step the navigation reached.
-      if (interrupt.signal.aborted && !(error instanceof BrowserError) && !(error instanceof CaptureDialog) && !(error instanceof PopupOpened) && !operation().signal.aborted && !page.isClosed())
+      if (interrupt.signal.aborted && !(error instanceof BrowserError) && !(error instanceof CaptureDialog) && !(error instanceof PopupOpened) && !operation().signal.aborted && !page.isClosed()) {
+        await this.unsupported(tracking, true, operation().signal);
         throw new BrowserError('STALE_SCREEN','The Page changed during capture. Look again before any input.');
+      }
       throw error;
     } finally { if (tracking.interrupt === interrupt) tracking.interrupt = undefined; }
   }
@@ -386,7 +370,7 @@ export class ScreenController {
       // Rejections above send nothing and keep the latest observation usable. From here, each capture or input attempt consumes it.
       this.observation = undefined;
       // A followed page switch comes first, so input is never sent to a page this call did not observe.
-      await this.switchPage(this.tracking);
+      await this.switchPage(this.tracking, signal);
       let switched = this.unreported;
       if (switched && request.action !== 'look' && request.action !== 'wait') {
         const stale = new BrowserError('STALE_SCREEN', switched === 'popup'
@@ -397,7 +381,7 @@ export class ScreenController {
       }
       let page = this.page(), tracking = this.track(page);
       generation = tracking.generation;
-      await this.unsupported(tracking);
+      await this.unsupported(tracking, false, operation().signal);
       if (previous && supplied !== undefined) {
         if (previous.page !== page || previous.generation !== tracking.generation || !dimensionsEqual(previous.configured, page.viewportSize()))
           throw new BrowserError('STALE_SCREEN', 'The screen observation is no longer current. Look again before any input.');
@@ -414,52 +398,57 @@ export class ScreenController {
       let baseline = generation;
       if (request.action === 'scroll') await watchScroll(page,operation());
       effectStarted = !['look','wait'].includes(request.action);
-      await perform(async () => { const op=operation(); switch (request!.action) {
-        case 'look': break;
-        case 'click': { const p=point(request.x,request.y); await page.mouse.click(p.x,p.y); break; }
-        case 'move': { const p=point(request.x,request.y); await page.mouse.move(p.x,p.y); break; }
-        case 'drag':
-          { const from=point(request.x,request.y), to=point(request.toX,request.toY);
-          await page.mouse.move(from.x,from.y);
-          await page.mouse.down();
-          try { operation().signal.throwIfAborted(); await page.mouse.move(to.x,to.y,{steps:5}); }
-          finally { await page.mouse.up(); }
-          break; }
-        case 'scroll':
-          if (request.x !== undefined && request.y !== undefined) { const p=point(request.x,request.y); await page.mouse.move(p.x,p.y); }
-          await page.mouse.wheel(request.deltaX ?? 0,request.deltaY ?? 0); break;
-        case 'type':
-          for (const character of request.text) { operation().signal.throwIfAborted(); await page.keyboard.type(character); }
-          break;
-        case 'press': await page.keyboard.press(request.key); break;
-        case 'back': await page.goBack({ waitUntil:'commit',timeout:op.timeoutMs,signal:op.signal }); break;
-        case 'forward': await page.goForward({ waitUntil:'commit',timeout:op.timeoutMs,signal:op.signal }); break;
-        case 'reload': await page.reload({ waitUntil:'commit',timeout:op.timeoutMs,signal:op.signal }); break;
-        case 'wait': await delay(request.milliseconds,undefined,{signal:operation().signal}); break;
-      } });
-      await this.unsupported(tracking);
-      // An input that opened a tab, or closed the followed tab, is observed on the page it led to.
-      const after = await this.switchPage(tracking);
-      if (after) { switched = after; this.unreported = after; page = this.page(); tracking = this.track(page); generation = baseline = tracking.generation; }
-      // The image and its geometry must show where the wheel came to rest, or the next input would be judged stale.
-      if (request.action === 'scroll' && !after && !tracking.navigations.size && tracking.generation === generation) await scrollSettled(page,operation());
+      if (effectStarted) tracking.inputActive = true;
       let captured: Capture | undefined;
-      for (let attempt=0; !captured; attempt++) {
-        if (attempt || switched || tracking.navigations.size || tracking.generation !== generation) await this.settle(page,tracking,operation());
-        generation = tracking.generation;
-        try { captured = await this.capture(page,tracking,generation,request,operation,started,action.id,attempt); }
-        catch (error) {
-          // A tab the page opened during the capture becomes the observed page, whose capture starts over.
-          if (error instanceof PopupOpened) {
-            const next = await this.switchPage(tracking);
-            if (next) { switched = next; page = this.page(); tracking = this.track(page); generation = baseline = tracking.generation; attempt = -1; }
-            continue;
+      try {
+        await perform(async () => { const op=operation(); switch (request!.action) {
+          case 'look': break;
+          case 'click': { const p=point(request.x,request.y); await page.mouse.click(p.x,p.y); break; }
+          case 'move': { const p=point(request.x,request.y); await page.mouse.move(p.x,p.y); break; }
+          case 'drag':
+            { const from=point(request.x,request.y), to=point(request.toX,request.toY);
+            await page.mouse.move(from.x,from.y);
+            await page.mouse.down();
+            try { operation().signal.throwIfAborted(); await page.mouse.move(to.x,to.y,{steps:5}); }
+            finally { await page.mouse.up(); }
+            break; }
+          case 'scroll':
+            if (request.x !== undefined && request.y !== undefined) { const p=point(request.x,request.y); await page.mouse.move(p.x,p.y); }
+            await page.mouse.wheel(request.deltaX ?? 0,request.deltaY ?? 0); break;
+          case 'type':
+            for (const character of request.text) { operation().signal.throwIfAborted(); await page.keyboard.type(character); }
+            break;
+          case 'press': await page.keyboard.press(request.key); break;
+          case 'back': await page.goBack({ waitUntil:'commit',timeout:op.timeoutMs,signal:op.signal }); break;
+          case 'forward': await page.goForward({ waitUntil:'commit',timeout:op.timeoutMs,signal:op.signal }); break;
+          case 'reload': await page.reload({ waitUntil:'commit',timeout:op.timeoutMs,signal:op.signal }); break;
+          case 'wait': await delay(request.milliseconds,undefined,{signal:operation().signal}); break;
+        } });
+        await this.unsupported(tracking, false, operation().signal);
+        // An input that opened a tab, or closed the followed tab, is observed on the page it led to.
+        const after = await this.switchPage(tracking, operation().signal);
+        if (after) { tracking.inputActive = false; switched = after; this.unreported = after; page = this.page(); tracking = this.track(page); generation = baseline = tracking.generation; }
+        // The image and its geometry must show where the wheel came to rest, or the next input would be judged stale.
+        if (request.action === 'scroll' && !after && !tracking.navigations.size && tracking.generation === generation) await scrollSettled(page,operation());
+        for (let attempt=0; !captured; attempt++) {
+          if (attempt || switched || tracking.navigations.size || tracking.generation !== generation) await this.settle(page,tracking,operation());
+          generation = tracking.generation;
+          try { captured = await this.capture(page,tracking,generation,request,operation,started,action.id,attempt); }
+          catch (error) {
+            // A tab the page opened during the capture becomes the observed page, whose capture starts over.
+            if (error instanceof PopupOpened) {
+              const next = await this.switchPage(tracking, operation().signal);
+              if (next) { tracking.inputActive = false; switched = next; page = this.page(); tracking = this.track(page); generation = baseline = tracking.generation; attempt = -1; }
+              continue;
+            }
+            // Only the capture is retaken, once; input is never replayed. A dialog or an exhausted capture timeout is the
+            // failure itself: retaking would report the same dialog in another shape, depending on which timer fired first.
+            if (attempt || signal.aborted || page.isClosed() || this.page() !== page || this.dialogPending?.() || error instanceof CaptureDialog ||
+              error instanceof Error && error.name === 'TimeoutError' || error instanceof BrowserError && error.code !== 'STALE_SCREEN') throw error;
           }
-          // Only the capture is retaken, once; input is never replayed. A dialog or an exhausted capture timeout is the
-          // failure itself: retaking would report the same dialog in another shape, depending on which timer fired first.
-          if (attempt || signal.aborted || page.isClosed() || this.page() !== page || this.dialogPending?.() || error instanceof CaptureDialog ||
-            error instanceof Error && error.name === 'TimeoutError' || error instanceof BrowserError && error.code !== 'STALE_SCREEN') throw error;
         }
+      } finally {
+        tracking.inputActive = false;
       }
       signal.throwIfAborted();
       const observationId=randomUUID();

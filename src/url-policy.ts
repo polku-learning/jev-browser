@@ -37,9 +37,15 @@ const METADATA_HOSTS = new Set([
 
 function effectivePort(url: URL): string {
   if (url.port) return url.port;
-  if (url.protocol === 'https:') return '443';
-  if (url.protocol === 'http:') return '80';
+  if (url.protocol === 'https:' || url.protocol === 'wss:') return '443';
+  if (url.protocol === 'http:' || url.protocol === 'ws:') return '80';
   return '';
+}
+
+function effectiveScheme(protocol: string): 'http:' | 'https:' | undefined {
+  if (protocol === 'http:' || protocol === 'ws:') return 'http:';
+  if (protocol === 'https:' || protocol === 'wss:') return 'https:';
+  return undefined;
 }
 
 function parseValidPort(rawPort: string): string | undefined {
@@ -128,8 +134,14 @@ function parseHttpUrl(rawUrl: string): URL | undefined {
   return parsed;
 }
 
+function parseHttpOrWsUrl(rawUrl: string): URL | undefined {
+  const parsed = URL.parse(rawUrl.trim());
+  if (!parsed || !effectiveScheme(parsed.protocol)) return undefined;
+  return parsed;
+}
+
 function matchesRule(parsed: URL, rule: AllowedOriginRule): boolean {
-  if (rule.scheme && parsed.protocol !== rule.scheme) return false;
+  if (rule.scheme && effectiveScheme(parsed.protocol) !== rule.scheme) return false;
   if (rule.port && effectivePort(parsed) !== rule.port) return false;
   const host = parsed.hostname.toLowerCase();
   if (rule.wildcard) {
@@ -147,11 +159,12 @@ function matchesParsedUrl(parsed: URL, allowedDomains: readonly string[]): boole
 }
 
 /**
- * Checks whether an HTTP(S) URL matches at least one allowlist entry.
- * Explicit scheme and port constraints are preserved; bare hosts match either HTTP(S) scheme and any port.
+ * Checks whether an HTTP(S) or WebSocket (ws/wss) URL matches at least one allowlist entry.
+ * Explicit scheme and port constraints are preserved (`ws:` maps to `http:`/80, `wss:` maps to `https:`/443);
+ * bare hosts match any supported scheme and port.
  */
 export function matchesAllowedDomain(url: string, allowedDomains: readonly string[]): boolean {
-  const parsed = parseHttpUrl(url);
+  const parsed = parseHttpOrWsUrl(url);
   if (!parsed) return false;
   return matchesParsedUrl(parsed, allowedDomains);
 }
@@ -194,7 +207,7 @@ export function evaluateOriginPolicy(
 
   if (options.isNavigation && lower === 'about:blank') return undefined;
 
-  const parsed = parseHttpUrl(trimmed);
+  const parsed = options.isNavigation ? parseHttpUrl(trimmed) : parseHttpOrWsUrl(trimmed);
   if (!parsed) {
     if (options.isNavigation) {
       return options.label === 'allowedDomains'
