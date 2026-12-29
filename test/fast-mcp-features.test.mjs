@@ -71,8 +71,10 @@ test('batch_execute runs sequential steps, supports stopOnFirstError & continueO
   assert.equal(okRes.structuredContent.succeeded, 3);
   assert.equal(okRes.structuredContent.failed, 0);
   assert.equal(okRes.structuredContent.stoppedEarly, false);
+  assert.equal(okRes.structuredContent.aborted, false);
+  assert.equal(okRes.structuredContent.abortReason, undefined);
 
-  // 2. stopOnFirstError: true (default) stops after failing step & enforces capabilities
+  // 2. stopOnFirstError: true (default) stops after failing step, enforces caps, and signals MCP isError on total failure
   const capRes = await client.callTool({
     name: 'browser_batch_execute',
     arguments: {
@@ -82,14 +84,16 @@ test('batch_execute runs sequential steps, supports stopOnFirstError & continueO
       ],
     },
   });
-  assert.notEqual(capRes.isError, true);
-  assert.equal(capRes.structuredContent.status, 'partial');
+  assert.equal(capRes.isError, true);
+  assert.equal(capRes.structuredContent.status, 'failed');
+  assert.equal(capRes.structuredContent.succeeded, 0);
   assert.equal(capRes.structuredContent.failed, 1);
   assert.equal(capRes.structuredContent.stoppedEarly, true);
+  assert.equal(capRes.structuredContent.aborted, false);
   assert.equal(capRes.structuredContent.results.length, 1);
   assert.equal(capRes.structuredContent.results[0].error.code, 'CAPABILITY_DISABLED');
 
-  // 3. stopOnFirstError: false continues past errors
+  // 3. stopOnFirstError: false continues past errors (partial success keeps isError unset)
   const contRes = await client.callTool({
     name: 'browser_batch_execute',
     arguments: {
@@ -105,8 +109,128 @@ test('batch_execute runs sequential steps, supports stopOnFirstError & continueO
   assert.equal(contRes.structuredContent.failed, 1);
   assert.equal(contRes.structuredContent.succeeded, 1);
   assert.equal(contRes.structuredContent.stoppedEarly, false);
+  assert.equal(contRes.structuredContent.aborted, false);
   assert.equal(contRes.structuredContent.results[0].ok, false);
   assert.equal(contRes.structuredContent.results[1].ok, true);
+
+  // 4. Multi-step total failure under stopOnFirstError: false sets status=failed and MCP isError=true
+  const allFailRes = await client.callTool({
+    name: 'browser_batch_execute',
+    arguments: {
+      stopOnFirstError: false,
+      steps: [
+        { command: 'evaluate', args: { function: '() => 1' } },
+        { command: 'batch_execute', args: { steps: [] } },
+      ],
+    },
+  });
+  assert.equal(allFailRes.isError, true);
+  assert.equal(allFailRes.structuredContent.status, 'failed');
+  assert.equal(allFailRes.structuredContent.succeeded, 0);
+  assert.equal(allFailRes.structuredContent.failed, 2);
+  assert.equal(allFailRes.structuredContent.stoppedEarly, false);
+  assert.equal(allFailRes.structuredContent.aborted, false);
+  assert.equal(allFailRes.structuredContent.results.length, 2);
+  assert.equal(allFailRes.structuredContent.results[0].error.code, 'CAPABILITY_DISABLED');
+  assert.equal(allFailRes.structuredContent.results[1].error.code, 'INVALID_ARGUMENT');
+  assert.deepEqual(JSON.parse(allFailRes.content[0].text), allFailRes.structuredContent);
+});
+
+test('batch_execute preserves completed mutations on timeoutMs under stopOnFirstError false/true and fails on step-0 timeout', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  const resetPage = () => page.setContent(`
+    <main>
+      <input id="name" aria-label="Name" />
+      <button id="go" onclick="document.getElementById('out').textContent = 'Hi ' + document.getElementById('name').value">Submit</button>
+      <div id="out"></div>
+    </main>
+  `);
+  await resetPage();
+  const { client } = await connectMcp(t, core, { capabilities: [] });
+
+  // 1. timeoutMs after mutation with stopOnFirstError: false preserves step 0 and stops before step 2
+  const contTimeout = await client.callTool({
+    name: 'browser_batch_execute',
+    arguments: {
+      stopOnFirstError: false,
+      timeoutMs: 500,
+      steps: [
+        { command: 'type', args: { target: '#name', text: 'Alice' } },
+        { command: 'wait_for', args: { time: 5 } },
+        { command: 'click', args: { target: '#go' } },
+      ],
+    },
+  });
+  assert.notEqual(contTimeout.isError, true);
+  assert.equal(contTimeout.structuredContent.status, 'partial');
+  assert.equal(contTimeout.structuredContent.aborted, true);
+  assert.equal(contTimeout.structuredContent.stoppedEarly, true);
+  assert.equal(contTimeout.structuredContent.abortReason.code, 'TIMEOUT');
+  assert.equal(contTimeout.structuredContent.succeeded, 1);
+  assert.equal(contTimeout.structuredContent.failed, 1);
+  assert.equal(contTimeout.structuredContent.results.length, 2);
+  assert.equal(contTimeout.structuredContent.results[0].ok, true);
+  assert.equal(contTimeout.structuredContent.results[0].command, 'type');
+  assert.equal(contTimeout.structuredContent.results[1].ok, false);
+  assert.equal(contTimeout.structuredContent.results[1].command, 'wait_for');
+  assert.equal(contTimeout.structuredContent.results[1].error.code, 'TIMEOUT');
+  assert.equal(await page.locator('#name').inputValue(), 'Alice');
+  assert.equal(await page.locator('#out').textContent(), '');
+
+  // 2. timeoutMs after mutation with stopOnFirstError: true preserves step 0 and stops before step 2
+  await resetPage();
+  const stopTimeout = await client.callTool({
+    name: 'browser_batch_execute',
+    arguments: {
+      stopOnFirstError: true,
+      timeoutMs: 500,
+      steps: [
+        { command: 'type', args: { target: '#name', text: 'Bob' } },
+        { command: 'wait_for', args: { time: 5 } },
+        { command: 'click', args: { target: '#go' } },
+      ],
+    },
+  });
+  assert.notEqual(stopTimeout.isError, true);
+  assert.equal(stopTimeout.structuredContent.status, 'partial');
+  assert.equal(stopTimeout.structuredContent.aborted, true);
+  assert.equal(stopTimeout.structuredContent.stoppedEarly, true);
+  assert.equal(stopTimeout.structuredContent.abortReason.code, 'TIMEOUT');
+  assert.equal(stopTimeout.structuredContent.succeeded, 1);
+  assert.equal(stopTimeout.structuredContent.failed, 1);
+  assert.equal(stopTimeout.structuredContent.results.length, 2);
+  assert.equal(stopTimeout.structuredContent.results[0].ok, true);
+  assert.equal(stopTimeout.structuredContent.results[1].ok, false);
+  assert.equal(await page.locator('#name').inputValue(), 'Bob');
+  assert.equal(await page.locator('#out').textContent(), '');
+
+  // 3. timeoutMs on step 0 reports status=failed and MCP isError=true with preserved abort metadata
+  await resetPage();
+  const step0Timeout = await client.callTool({
+    name: 'browser_batch_execute',
+    arguments: {
+      stopOnFirstError: true,
+      timeoutMs: 150,
+      steps: [
+        { command: 'wait_for', args: { time: 5 } },
+        { command: 'click', args: { target: '#go' } },
+      ],
+    },
+  });
+  assert.equal(step0Timeout.isError, true);
+  assert.equal(step0Timeout.structuredContent.status, 'failed');
+  assert.equal(step0Timeout.structuredContent.aborted, true);
+  assert.equal(step0Timeout.structuredContent.stoppedEarly, true);
+  assert.equal(step0Timeout.structuredContent.abortReason.code, 'TIMEOUT');
+  assert.equal(step0Timeout.structuredContent.succeeded, 0);
+  assert.equal(step0Timeout.structuredContent.failed, 1);
+  assert.equal(step0Timeout.structuredContent.results.length, 1);
+  assert.equal(step0Timeout.structuredContent.results[0].ok, false);
+  assert.equal(step0Timeout.structuredContent.results[0].error.code, 'TIMEOUT');
 });
 
 test('find_elements, diagnose, snapshot_diff, and take_screenshot JPEG quality work via MCP and redact secrets', async t => {
@@ -208,4 +332,101 @@ test('Adaptive MCP Tool Catalog profiles (full, compact, minimal) slash tool cou
   assert.notEqual(exec.isError, true);
   const queried = await minimal.client.callTool({ name: 'browser_query', arguments: { command: 'assert', args: { target: '#b', property: 'text', expected: 'Clicked' } } });
   assert.notEqual(queried.isError, true);
+});
+
+test('compact snapshot exposes bounded select options and page state; diff reports option & readOnly changes; find_elements exposes truncation', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+
+  const manyOptions = Array.from({ length: 12 }, (_, idx) => {
+    const num = idx + 1;
+    const selected = num === 11 ? ' selected' : '';
+    const disabled = num === 2 ? ' disabled' : '';
+    return `<option value="v${num}"${selected}${disabled}>Choice ${num}</option>`;
+  }).join('');
+
+  await page.setContent(`
+    <main aria-busy="true" style="height: 3000px">
+      <h1>Dropdown & Scroll Fixture</h1>
+      <label for="plan">Plan</label>
+      <select id="plan" name="plan">
+        <option value="free" selected>Free</option>
+        <option value="pro">Pro</option>
+        <option value="ent" disabled>Enterprise</option>
+      </select>
+      <label for="many">Many</label>
+      <select id="many" name="many">${manyOptions}</select>
+      <input id="notes" aria-label="Notes" value="hello" />
+      <button type="button">Extra 1</button>
+      <button type="button">Extra 2</button>
+    </main>
+  `);
+  const { client } = await connectMcp(t, core);
+
+  // 1. Compact snapshot exposes bounded options, selected/disabled markers, busy, scroll, and truncation flags
+  const snapCompact = await client.callTool({ name: 'browser_snapshot', arguments: { format: 'compact' } });
+  assert.notEqual(snapCompact.isError, true);
+  const snapData = snapCompact.structuredContent;
+  assert.equal(snapData.busy, true);
+  assert.equal(snapData.truncatedElements, false);
+  assert.equal(snapData.truncatedTexts, false);
+  assert.ok(snapData.scroll && snapData.scroll.maxY > 0, 'scroll.maxY should reflect 3000px page height');
+  const snapLines = snapData.compact.split('\n');
+  assert.ok(snapLines[0].includes('busy'), 'header should include busy token');
+  assert.ok(snapLines[0].includes(`scroll=${Math.round(snapData.scroll.y)}/${Math.round(snapData.scroll.maxY)}`), 'header should include scroll coordinates');
+
+  const planLine = snapLines.find(line => line.includes('"Plan"'));
+  assert.ok(planLine, 'compact snapshot should include Plan select');
+  assert.ok(planLine.includes('options=*Free=free | Pro=pro | Enterprise=ent (disabled)'), `unexpected Plan options: ${planLine}`);
+
+  const manyLine = snapLines.find(line => line.includes('"Many"'));
+  assert.ok(manyLine, 'compact snapshot should include Many select');
+  assert.ok(manyLine.includes('options=*Choice 11=v11 | '), `selected option should appear first: ${manyLine}`);
+  assert.ok(manyLine.includes('+4 more'), `12-option select should cap at 8 and append +4 more: ${manyLine}`);
+  const manyOptionsMatch = manyLine.match(/options=([^\]]+)/);
+  assert.ok(manyOptionsMatch);
+  const optionTokens = manyOptionsMatch[1].split(' | ');
+  assert.equal(optionTokens.length, 9, '8 options + 1 overflow marker');
+
+  // 2. Selecting an option is detected by browser_snapshot_diff in JSON mode
+  const selRes = await client.callTool({ name: 'browser_select_option', arguments: { target: '#plan', values: ['pro'] } });
+  assert.notEqual(selRes.isError, true);
+
+  const diffJson = await client.callTool({ name: 'browser_snapshot_diff', arguments: {} });
+  assert.notEqual(diffJson.isError, true);
+  assert.equal(diffJson.structuredContent.summary.changedElements, 1);
+  assert.deepEqual(diffJson.structuredContent.changedElements[0].before.options.selected, [{ label: 'Free', value: 'free' }]);
+  assert.deepEqual(diffJson.structuredContent.changedElements[0].after.options.selected, [{ label: 'Pro', value: 'pro' }]);
+
+  // 3. Another option change + option disabled toggle + input readOnly toggle in compact diff
+  const selRes2 = await client.callTool({ name: 'browser_select_option', arguments: { target: '#plan', values: ['free'] } });
+  assert.notEqual(selRes2.isError, true);
+  await page.evaluate(() => {
+    const ent = document.querySelector('#plan option[value="ent"]');
+    if (ent) ent.disabled = false;
+    const notes = document.getElementById('notes');
+    if (notes) notes.readOnly = true;
+  });
+
+  const diffCompact = await client.callTool({ name: 'browser_snapshot_diff', arguments: { format: 'compact' } });
+  assert.notEqual(diffCompact.isError, true);
+  assert.equal(diffCompact.structuredContent.summary.changedElements, 2);
+  assert.ok(diffCompact.structuredContent.compact.includes('selected=Pro=pro->Free=free'), `missing selected delta: ${diffCompact.structuredContent.compact}`);
+  assert.ok(diffCompact.structuredContent.compact.includes('disabledOptions=Enterprise=ent->(none)'), `missing disabledOptions delta: ${diffCompact.structuredContent.compact}`);
+  assert.ok(diffCompact.structuredContent.compact.includes('readonly=true'), `missing readonly delta: ${diffCompact.structuredContent.compact}`);
+
+  // 4. browser_find_elements exposes truncated and truncatedElements in both JSON and compact modes when maxElements clips
+  const findJson = await client.callTool({ name: 'browser_find_elements', arguments: { maxElements: 2 } });
+  assert.notEqual(findJson.isError, true);
+  assert.equal(findJson.structuredContent.truncated, true);
+  assert.equal(findJson.structuredContent.truncatedElements, true);
+
+  const findCompact = await client.callTool({ name: 'browser_find_elements', arguments: { maxElements: 2, format: 'compact' } });
+  assert.notEqual(findCompact.isError, true);
+  assert.equal(findCompact.structuredContent.truncated, true);
+  assert.equal(findCompact.structuredContent.truncatedElements, true);
+  assert.ok(findCompact.structuredContent.compact.includes('# truncated:'), `missing compact truncation notice: ${findCompact.structuredContent.compact}`);
 });

@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   JevBrowser,
+  SqliteTrajectoryStore,
   exportPlaywrightCode,
   diffSnapshots,
   renderRunReportHtml,
@@ -14,29 +16,252 @@ import {
 } from '../dist/index.js';
 import { fixtureBrowser } from './helpers.mjs';
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const TSC_BIN = join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+const BIOME_BIN = join(REPO_ROOT, 'node_modules', '@biomejs', 'biome', 'bin', 'biome');
+
+function verifyGeneratedPlaywrightFiles(t, cases) {
+  const cacheRoot = join(REPO_ROOT, 'node_modules', '.cache');
+  mkdirSync(cacheRoot, { recursive: true });
+  const tscDir = mkdtempSync(join(cacheRoot, 'jev-codegen-'));
+  const biomeDir = mkdtempSync(join(tmpdir(), 'jev-codegen-biome-'));
+  t.after(() => {
+    rmSync(tscDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+    rmSync(biomeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+  });
+
+  const repoBiome = JSON.parse(readFileSync(join(REPO_ROOT, 'biome.json'), 'utf8'));
+  writeFileSync(
+    join(biomeDir, 'biome.json'),
+    JSON.stringify({
+      ...repoBiome,
+      vcs: { enabled: false },
+      files: { includes: ['**/*.spec.ts'] },
+      overrides: [],
+    }),
+    'utf8',
+  );
+
+  const tscFiles = [];
+  const biomeFiles = [];
+  for (const [name, code] of cases) {
+    assert.doesNotMatch(code, /\bRecord<[^>\n]*\bany\b/, `${name}: must not emit Record<..., any>`);
+    assert.doesNotMatch(code, /:\s*[^=\n]*\bany\b/, `${name}: must not emit explicit any`);
+    const tscFile = join(tscDir, `${name}.spec.ts`);
+    const biomeFile = join(biomeDir, `${name}.spec.ts`);
+    writeFileSync(tscFile, code, 'utf8');
+    writeFileSync(biomeFile, code, 'utf8');
+    tscFiles.push(tscFile);
+    biomeFiles.push(biomeFile);
+  }
+
+  const biome = spawnSync(
+    process.execPath,
+    [BIOME_BIN, 'lint', '--error-on-warnings', '--config-path', biomeDir, ...biomeFiles],
+    { cwd: biomeDir, encoding: 'utf8' },
+  );
+  assert.equal(biome.status, 0, `biome lint failed:\n${biome.stdout}\n${biome.stderr}`);
+
+  execFileSync(
+    process.execPath,
+    [TSC_BIN, '--ignoreConfig', '--noEmit', '--strict', '--noUncheckedIndexedAccess', '--skipLibCheck', ...tscFiles],
+    { cwd: REPO_ROOT, encoding: 'utf8' },
+  );
+}
+
 let browser;
 test.before(async () => { browser = await fixtureBrowser(); });
 test.after(async () => { await browser.close(); });
 
-test('exportPlaywrightCode ejects a semantic trajectory into clean Playwright Test code', () => {
-  const record = {
+test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fill, select, pointer, and static cases', t => {
+  const base = {
     version: 1,
     key: 'abcdef0123456789',
     instruction: 'Create lesson booking',
     startRoute: 'http://127.0.0.1:<port>/lessons/new',
     recordedAt: '2026-12-01T00:00:00Z',
-    steps: [
-      { route: 'http://127.0.0.1:<port>/lessons/new', kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input', inputType: 'date', fieldName: 'date' } },
-      { route: 'http://127.0.0.1:<port>/lessons/new', kind: 'select', option: { label: 'Pro annual', value: 'pro' }, locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select', fieldName: 'plan' } },
-      { route: 'http://127.0.0.1:<port>/lessons/new', kind: 'click', locator: { frame: 0, role: 'button', name: 'Save booking', tag: 'button' } },
-    ],
   };
 
-  const code = exportPlaywrightCode(record);
-  assert.match(code, /import \{ test \} from '@playwright\/test';/);
-  assert.match(code, /getByRole\("textbox", \{ name: "Lesson date", exact: true \}\)\.fill\(String\(values\.lesson\.date\)\)/);
-  assert.match(code, /getByRole\("combobox", \{ name: "Plan", exact: true \}\)\.selectOption\(\{ label: "Pro annual" \}\)/);
-  assert.match(code, /getByRole\("button", \{ name: "Save booking", exact: true \}\)\.click\(\)/);
+  const mixedFillAndStaticSelect = exportPlaywrightCode({
+    ...base,
+    steps: [
+      { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input', inputType: 'date', fieldName: 'date' } },
+      { route: base.startRoute, kind: 'select', option: { label: 'Pro annual', value: 'pro' }, locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select', fieldName: 'plan' } },
+      { route: base.startRoute, kind: 'click', locator: { frame: 0, role: 'button', name: 'Save booking', tag: 'button' } },
+    ],
+  });
+  assert.match(mixedFillAndStaticSelect, /import \{ test \} from '@playwright\/test';/);
+  assert.match(mixedFillAndStaticSelect, /const values: Record<string, unknown> = \{\};/);
+  assert.match(mixedFillAndStaticSelect, /getByRole\("textbox", \{ name: "Lesson date", exact: true \}\)\.fill\(readValue\(values, \["lesson","date"\]\)\)/);
+  assert.match(mixedFillAndStaticSelect, /getByRole\("combobox", \{ name: "Plan", exact: true \}\)\.selectOption\(\{ label: "Pro annual" \}\)/);
+  assert.match(mixedFillAndStaticSelect, /getByRole\("button", \{ name: "Save booking", exact: true \}\)\.click\(\)/);
+
+  const selectOnlyFlat = exportPlaywrightCode({
+    ...base,
+    instruction: 'Choose plan (flat)',
+    steps: [
+      { route: base.startRoute, kind: 'select', valueKey: 'plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select', fieldName: 'plan' } },
+    ],
+  });
+  assert.match(selectOnlyFlat, /const values: Record<string, unknown> = \{\};/);
+  assert.doesNotMatch(selectOnlyFlat, /function readValue\(/);
+  assert.match(selectOnlyFlat, /selectOption\(String\(values\["plan"\] \?\? ''\)\)/);
+
+  const selectOnlyPointer = exportPlaywrightCode({
+    ...base,
+    instruction: 'Choose plan (pointer)',
+    steps: [
+      { route: base.startRoute, kind: 'select', valueKey: '/account/plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select', fieldName: 'plan' } },
+    ],
+  });
+  assert.match(selectOnlyPointer, /const values: Record<string, unknown> = \{\};/);
+  assert.match(selectOnlyPointer, /function readValue\(/);
+  assert.match(selectOnlyPointer, /selectOption\(readValue\(values, \["account","plan"\]\)\)/);
+
+  const escapedPointerAndFlatFill = exportPlaywrightCode({
+    ...base,
+    instruction: 'Fill escaped pointer and flat keys',
+    steps: [
+      { route: base.startRoute, kind: 'fill', valueKey: 'customer-email', locator: { frame: 0, role: 'textbox', name: 'Email', tag: 'input' } },
+      { route: base.startRoute, kind: 'fill', valueKey: '/a~1b/c~0d/e~01f/first-name/0', locator: { frame: 0, role: 'textbox', name: 'Code', tag: 'input' } },
+    ],
+  });
+  assert.match(escapedPointerAndFlatFill, /readValue\(values, \["a\/b","c~d","e~1f","first-name","0"\]\)/);
+
+  const staticSelectOnly = exportPlaywrightCode({
+    ...base,
+    instruction: 'Static select options',
+    steps: [
+      { route: base.startRoute, kind: 'select', option: { label: 'Pro', value: 'pro' }, locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      { route: base.startRoute, kind: 'select', options: [{ label: 'A', value: 'a' }, { label: 'B', value: 'b' }], locator: { frame: 0, role: 'listbox', name: 'Tags', tag: 'select' } },
+    ],
+  });
+  assert.doesNotMatch(staticSelectOnly, /const values:/);
+  assert.doesNotMatch(staticSelectOnly, /function readValue\(/);
+
+  const missingLocatorParameterized = exportPlaywrightCode({
+    ...base,
+    instruction: 'Missing locator parameterized steps',
+    steps: [
+      { route: base.startRoute, kind: 'fill', valueKey: '/user/name' },
+      { route: base.startRoute, kind: 'select', valueKey: 'plan' },
+    ],
+  });
+  assert.doesNotMatch(missingLocatorParameterized, /const values:/);
+  assert.doesNotMatch(missingLocatorParameterized, /function readValue\(/);
+  assert.match(missingLocatorParameterized, /\/\/ Skipped fill step without locator/);
+  assert.match(missingLocatorParameterized, /\/\/ Skipped select step without locator/);
+
+  const customValuesVar = exportPlaywrightCode(
+    {
+      ...base,
+      instruction: 'Custom valuesVar collision check',
+      steps: [
+        { route: base.startRoute, kind: 'select', valueKey: '/nested/plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      ],
+    },
+    { valuesVar: 'readValue' },
+  );
+  assert.match(customValuesVar, /function readInputValue\(/);
+  assert.match(customValuesVar, /const readValue: Record<string, unknown> = \{\};/);
+  assert.match(customValuesVar, /selectOption\(readInputValue\(readValue, \["nested","plan"\]\)\)/);
+
+  const stepsOnly = exportPlaywrightCode(
+    {
+      ...base,
+      steps: [
+        { route: base.startRoute, kind: 'select', valueKey: 'plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      ],
+    },
+    { format: 'steps', valuesVar: 'inputs' },
+  );
+  assert.doesNotMatch(stepsOnly, /import \{ test \}/);
+  assert.doesNotMatch(stepsOnly, /const inputs:/);
+  assert.match(stepsOnly, /selectOption\(String\(inputs\["plan"\] \?\? ''\)\)/);
+
+  verifyGeneratedPlaywrightFiles(t, [
+    ['mixed-fill-static-select', mixedFillAndStaticSelect],
+    ['select-only-flat', selectOnlyFlat],
+    ['select-only-pointer', selectOnlyPointer],
+    ['escaped-pointer-flat-fill', escapedPointerAndFlatFill],
+    ['static-select-only', staticSelectOnly],
+    ['missing-locator-parameterized', missingLocatorParameterized],
+    ['custom-values-var', customValuesVar],
+  ]);
+
+  // Verify emitted pointer helper runtime behavior without null dereferences or prototype leaks.
+  const helperMatch = escapedPointerAndFlatFill.match(/function readValue\([\s\S]*?\n\}/);
+  assert.ok(helperMatch, 'Expected emitted readValue helper');
+  const helperDir = mkdtempSync(join(tmpdir(), 'jev-helper-'));
+  t.after(() => rmSync(helperDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
+  const helperScript = join(helperDir, 'check-helper.ts');
+  writeFileSync(
+    helperScript,
+    [
+      "import assert from 'node:assert/strict';",
+      helperMatch[0],
+      "const data: Record<string, unknown> = { 'a/b': { 'c~d': { 'e~1f': { 'first-name': ['ok'] } } }, nul: null };",
+      "assert.equal(readValue(data, ['a/b', 'c~d', 'e~1f', 'first-name', '0']), 'ok');",
+      "assert.equal(readValue(data, ['nul', 'missing']), '');",
+      "assert.equal(readValue(data, ['missing', 'deep']), '');",
+      "assert.equal(readValue(data, ['toString']), '');",
+    ].join('\n'),
+    'utf8',
+  );
+  execFileSync(process.execPath, [helperScript], { encoding: 'utf8' });
+});
+
+test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and compiles strictly', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-export-sqlite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
+  const dbPath = join(dir, 'trajectories.sqlite');
+  const store = new SqliteTrajectoryStore(dbPath);
+  const selectRecord = {
+    version: 1,
+    key: 'select-key-0001',
+    instruction: 'Select billing tier',
+    startRoute: 'http://127.0.0.1:<port>/billing',
+    recordedAt: '2026-12-01T00:00:00Z',
+    steps: [
+      { route: 'http://127.0.0.1:<port>/billing', kind: 'select', valueKey: '/billing/tier', locator: { frame: 0, role: 'combobox', name: 'Tier', tag: 'select' } },
+    ],
+  };
+  const fillRecord = {
+    version: 1,
+    key: 'fill-key-0002',
+    instruction: 'Fill coupon code',
+    startRoute: 'http://127.0.0.1:<port>/billing',
+    recordedAt: '2026-12-01T00:00:01Z',
+    steps: [
+      { route: 'http://127.0.0.1:<port>/billing', kind: 'fill', valueKey: 'coupon', locator: { frame: 0, role: 'textbox', name: 'Coupon', tag: 'input' } },
+    ],
+  };
+  try {
+    await store.set(selectRecord.key, selectRecord);
+    await store.set(fillRecord.key, fillRecord);
+  } finally {
+    await store.close();
+  }
+
+  const out = execFileSync(process.execPath, ['dist/cli.js', 'export-playwright', dbPath, selectRecord.key], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  assert.match(out, /Select billing tier/);
+  assert.doesNotMatch(out, /Fill coupon code/);
+  verifyGeneratedPlaywrightFiles(t, [['cli-sqlite-single-key', out]]);
+
+  const missing = spawnSync(process.execPath, ['dist/cli.js', 'export-playwright', dbPath, 'missing-key'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /NO_MATCH/);
+
+  // Guard against reintroducing duplicate store.get(wantedKey) lookups in src/cli.ts.
+  const cliSource = readFileSync(resolve(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
+  const getCalls = cliSource.match(/store\.get\(wantedKey\)/g) ?? [];
+  assert.equal(getCalls.length, 1, 'CLI export-playwright must call store.get(wantedKey) only once');
 });
 
 test('diffSnapshots and browser.snapshotDiff return only added/changed/removed elements and texts', async t => {
