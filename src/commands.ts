@@ -25,7 +25,7 @@ const instruction = z.string().trim().min(1);
 const values = z.record(z.string().min(1), z.string()).optional().describe('Named literal inputs, referred to by name in instruction. Values are withheld from Jev.');
 const runValues = z.record(z.string(),z.json()).optional();
 const fieldType = z.enum(['string', 'number', 'boolean']);
-const field = z.union([fieldType, z.object({ type: fieldType, description: z.string().optional().describe('Field meaning, sent to Jev.'), nullable: z.boolean().optional().describe('Allow null.') }).strict()]);
+const field = z.union([fieldType, z.object({ type: fieldType.describe('Scalar field type: string, number, or boolean.'), description: z.string().optional().describe('Field meaning, sent to Jev.'), nullable: z.boolean().optional().describe('Allow null.') }).strict()]);
 const confidence = z.number().min(0).max(1).optional();
 const minConfidence = confidence.describe('Required decision confidence (default 0.8).');
 const minSourceConfidence = confidence.describe('Required source-binding confidence (default minConfidence).');
@@ -268,7 +268,7 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     try { await browser.recordScreenDenied(request.command); } catch { /* Recording cannot authorize a forbidden command. */ }
     throw new BrowserError('SCREEN_ONLY', 'This session accepts only screen operations and close.');
   }
-  const options = { signal, ...('scope' in request ? { scope: request.scope } : {}), ...(request.command==='act'||request.command==='observe'?{values:request.values}:{}),
+  const options = { signal, ...('timeoutMs' in request && request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}), ...('scope' in request ? { scope: request.scope } : {}), ...(request.command==='act'||request.command==='observe'?{values:request.values}:{}),
     ...Object.fromEntries(observationKeys.flatMap(key => key in request && (request as Record<string, unknown>)[key] !== undefined ? [[key, (request as Record<string, unknown>)[key]]] : [])) };
   switch (request.command) {
     case 'screen': { const { command, ...screen } = request; return browser.screen(screen, { signal }); }
@@ -303,6 +303,11 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     }
     case 'batch_execute': {
       const started = performance.now();
+      const batchTimeout = request.timeoutMs;
+      const batchDeadline = batchTimeout !== undefined ? started + batchTimeout : undefined;
+      const batchSignal = batchTimeout !== undefined
+        ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(batchTimeout)]) : AbortSignal.timeout(batchTimeout))
+        : signal;
       const stopOnFirstError = request.stopOnFirstError !== false;
       const results: BatchStepResult[] = [];
       let succeeded = 0;
@@ -311,9 +316,10 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
       let aborted = false;
       let abortReason: PublicError | undefined;
       for (let i = 0; i < request.steps.length; i++) {
-        if (signal?.aborted) {
+        const remainingMs = batchDeadline !== undefined ? Math.max(0, Math.floor(batchDeadline - performance.now())) : undefined;
+        if (batchSignal?.aborted || (remainingMs !== undefined && remainingMs <= 0)) {
           aborted = true;
-          abortReason = publicError(signal.reason);
+          abortReason = publicError(batchSignal?.aborted ? batchSignal.reason : new BrowserError('TIMEOUT', 'The batch_execute operation timed out.'));
           stoppedEarly = true;
           break;
         }
@@ -328,15 +334,25 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
         try {
           const parsedStep = parseCommand({ ...(step.args ?? {}), command: stepName });
           if (!browser.screenOnly) requireCapability(capabilities, parsedStep.command);
-          const stepResult = await executeCommand(browser, parsedStep, signal, capabilities);
+          const hasStepTimeout = 'timeoutMs' in parsedStep && parsedStep.timeoutMs !== undefined;
+          const effectiveTimeout = hasStepTimeout
+            ? (remainingMs !== undefined ? Math.min(parsedStep.timeoutMs!, remainingMs) : parsedStep.timeoutMs!)
+            : undefined;
+          const stepSignal = effectiveTimeout !== undefined
+            ? (batchSignal ? AbortSignal.any([batchSignal, AbortSignal.timeout(effectiveTimeout)]) : AbortSignal.timeout(effectiveTimeout))
+            : batchSignal;
+          const effectiveStep = hasStepTimeout && effectiveTimeout !== parsedStep.timeoutMs
+            ? ({ ...parsedStep, timeoutMs: effectiveTimeout } as Command)
+            : parsedStep;
+          const stepResult = await executeCommand(browser, effectiveStep, stepSignal, capabilities);
           succeeded++;
           results.push({ index: i, command: parsedStep.command, ok: true, result: stepResult });
         } catch (error) {
           failed++;
           results.push({ index: i, command: stepName, ok: false, error: publicError(error) });
-          if (signal?.aborted) {
+          if (batchSignal?.aborted) {
             aborted = true;
-            abortReason = publicError(signal.reason);
+            abortReason = publicError(batchSignal.reason);
             stoppedEarly = i < request.steps.length - 1;
             break;
           }
