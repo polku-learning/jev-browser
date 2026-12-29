@@ -431,11 +431,11 @@ export async function semanticWithinScope(ref:{frame:Frame;handle:ElementHandle<
   }finally{await Promise.allSettled(roots.map(root=>root.dispose()));}
 }
 
-/** Run a JevDOM callback in a frame, ensuring the bundle is installed and skipping detached child frames. */
+/** Run a JevDOM callback in a frame via the Playwright-owned JSHandle runtime, skipping detached child frames. */
 export async function runJevDomInFrame<R>(
   page: Page,
   frame: Frame,
-  fn: (runtime: typeof import('./dom.js')) => R,
+  fn: (runtime: typeof DOM) => R,
   signal?: AbortSignal,
 ): Promise<R | undefined> {
   signal?.throwIfAborted();
