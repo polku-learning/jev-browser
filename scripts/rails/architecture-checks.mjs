@@ -253,3 +253,18 @@ export function checkDomRuntimeIsolation(filesWithSources) {
   }
   return violations;
 }
+
+const HARDCODED_CONTENTEDITABLE_SELECTOR_RE =
+  /\[\s*contenteditable\s*=\s*(?:['"]?true['"]?|['"]?plaintext-only['"]?)\s*\]/i;
+
+export function checkContentEditableSelectors(filesWithSources) {
+  const violations = [];
+  for (const [file, source] of filesWithSources) {
+    if (HARDCODED_CONTENTEDITABLE_SELECTOR_RE.test(source)) {
+      violations.push(
+        `${file} must not hardcode [contenteditable="true"] or [contenteditable="plaintext-only"] selectors; use isContentEditable`,
+      );
+    }
+  }
+  return violations;
+}

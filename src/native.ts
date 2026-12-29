@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ElementHandle, Frame, Locator, Page, Route } from 'playwright-core';
 import { BrowserError } from './errors.js';
+import { normalizeEditableText } from './editable-text.js';
 import { publicURL } from './observation.js';
 import { BrowserEvents } from './browser-events.js';
 import type { ParsedNativeCommand } from './native-schemas.js';
@@ -127,11 +128,12 @@ export function normalizeTemporalInput(inputType: string, raw: string): string {
   return raw;
 }
 
-/** Reliably clear and overwrite text and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
+/** Reliably clear and overwrite text, rich-text contenteditable, and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
 async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
   const readMeta = (el: Element) => {
     if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
     if (el instanceof HTMLTextAreaElement) return { tag: 'textarea' as const, type: '', value: el.value };
+    if (el instanceof HTMLElement && el.isContentEditable) return { tag: 'contenteditable' as const, type: '', value: el.innerText };
     return { tag: 'other' as const, type: '', value: '' };
   };
   const meta = await ('count' in target ? (target as Locator).evaluate(readMeta) : (target as ElementHandle<Element>).evaluate(readMeta))
@@ -161,7 +163,54 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
       if ('count' in target) await (target as Locator).evaluate(forceSet, value);
       else await (target as ElementHandle<Element>).evaluate(forceSet, value);
     }
+  } else if (meta.tag === 'contenteditable') {
+    const readEditable = (el: Element) => (el as HTMLElement).innerText;
+    const evalTarget = <R>(fn: (el: Element, arg: string) => R, arg: string) =>
+      'count' in target ? (target as Locator).evaluate(fn, arg) : (target as ElementHandle<Element>).evaluate(fn, arg);
+    const after = await ('count' in target ? (target as Locator).evaluate(readEditable) : (target as ElementHandle<Element>).evaluate(readEditable)).catch(() => value);
+    if (normalizeEditableText(after) !== normalizeEditableText(value)) {
+      const replaceEditable = (el: Element, next: string) => {
+        const host = el as HTMLElement;
+        const doc = host.ownerDocument;
+        const win = doc.defaultView;
+        host.focus();
+        const sel = win?.getSelection();
+        if (sel) {
+          const range = doc.createRange();
+          range.selectNodeContents(host);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        doc.execCommand?.('delete', false);
+        if (next) doc.execCommand?.('insertText', false, next);
+        return host.innerText;
+      };
+      const afterExec = await evalTarget(replaceEditable, value).catch(() => after);
+      if (normalizeEditableText(afterExec) !== normalizeEditableText(value)) {
+        const forceEditable = (el: Element, next: string) => {
+          const host = el as HTMLElement;
+          host.focus();
+          host.textContent = next;
+          const event = typeof InputEvent === 'function'
+            ? new InputEvent('input', { bubbles: true, inputType: next ? 'insertText' : 'deleteContentBackward', data: next || null })
+            : new Event('input', { bubbles: true });
+          host.dispatchEvent(event);
+        };
+        await evalTarget(forceEditable, value);
+      }
+    }
   }
+}
+
+/** Read element value for native assert, supporting contenteditable hosts with normalized text. */
+async function readNativeValue(target: Locator | ElementHandle<Element>): Promise<string> {
+  const readEditable = (el: Element) =>
+    el instanceof HTMLElement && el.isContentEditable
+      ? { editable: true as const, text: el.innerText }
+      : { editable: false as const, text: '' };
+  const probe = await ('count' in target ? (target as Locator).evaluate(readEditable) : (target as ElementHandle<Element>).evaluate(readEditable));
+  if (probe.editable) return normalizeEditableText(probe.text);
+  return target.inputValue();
 }
 
 /** Detect whether target resolves to a connected, enabled file input or its label without waiting for attachment. */
@@ -391,7 +440,7 @@ export class NativeBrowser extends BrowserEvents {
             case 'url': return page.url(); case 'title': return page.title();
             case 'visible': return t!.isVisible(); case 'hidden': return !(await t!.isVisible());
             case 'enabled': return t!.isEnabled(); case 'checked': return t!.isChecked();
-            case 'text': return t!.textContent(); case 'value': return t!.inputValue();
+            case 'text': return t!.textContent(); case 'value': return readNativeValue(t!);
             case 'count': return 'count' in t! ? (t as Locator).count() : (await (t as ElementHandle<Element>).evaluate(e => e.isConnected)) ? 1 : 0;
           }
         };

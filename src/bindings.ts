@@ -1,4 +1,5 @@
 import { BrowserError } from './errors.js';
+import { normalizeEditableText } from './editable-text.js';
 import { normalizeTemporalInput } from './native.js';
 import { modelElementId } from './actions.js';
 import type { DecisionRequest } from './decision.js';
@@ -84,7 +85,7 @@ export function bindingQuestions(snapshot: Snapshot, inputs: InputBinding[], all
 }
 
 export interface ControlState {
-  connected: boolean; value: string | boolean | string[] | undefined; valid: boolean; expanded?: boolean;
+  connected: boolean; value: string | boolean | string[] | undefined; valid: boolean; expanded?: boolean; editable?: boolean;
 }
 export interface CommitFormInspection {
   states: Map<ElementRef, ControlState>;
@@ -114,6 +115,7 @@ function evaluateCommitFrame(_anchor: Element, payload: CommitFramePayload): Com
   const readState = (el: Element): ControlState => {
     const input = el as HTMLInputElement;
     let value: string | boolean | string[] | undefined;
+    let editable = false;
     if (el instanceof HTMLSelectElement) {
       const identity = (option: HTMLOptionElement) => JSON.stringify([option.index, option.label, option.value]);
       value = el.multiple ? Array.from(el.selectedOptions, identity) : el.selectedIndex < 0 ? undefined : identity(el.options[el.selectedIndex]!);
@@ -123,8 +125,8 @@ function evaluateCommitFrame(_anchor: Element, payload: CommitFramePayload): Com
     else if (['checkbox','switch','radio'].includes(el.getAttribute('role') ?? '')) {
       const checked = el.getAttribute('aria-checked'); value = checked === 'true' ? true : checked === 'false' ? false : undefined;
     } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) value = input.value;
-    else if (el instanceof HTMLElement && el.isContentEditable) value = el.innerText;
-    return { connected: el.isConnected, value, expanded: el.getAttribute('role') === 'combobox' && el.getAttribute('aria-expanded') === 'true', valid: (!('validity' in el) || input.validity.valid) && el.getAttribute('aria-invalid') !== 'true' };
+    else if (el instanceof HTMLElement && el.isContentEditable) { value = el.innerText; editable = true; }
+    return { connected: el.isConnected, value, expanded: el.getAttribute('role') === 'combobox' && el.getAttribute('aria-expanded') === 'true', valid: (!('validity' in el) || input.validity.valid) && el.getAttribute('aria-invalid') !== 'true', ...(editable ? { editable: true } : {}) };
   };
   const formAnchor = payload.form[0];
   const formEl = formAnchor ? ((formAnchor as HTMLInputElement).form ?? formAnchor.closest('form')) : null;
@@ -142,10 +144,15 @@ function evaluateCommitFrame(_anchor: Element, payload: CommitFramePayload): Com
   const formValid = !!formEl && Array.from(formEl.elements).every(control => (!('validity' in control) || (control as HTMLInputElement).validity.valid) && control.getAttribute('aria-invalid') !== 'true');
   return { states, formBusy, formValid, unboundIndices };
 }
+const normalizeControlState = (state: ControlState): ControlState =>
+  state.editable && typeof state.value === 'string'
+    ? { ...state, value: normalizeEditableText(state.value) }
+    : state;
+
 /** This returns local values only. It is not part of the model observation. */
 export async function readControl(ref: ElementRef): Promise<ControlState> {
   const result = await ref.handle.evaluate(evaluateCommitFrame, { form: [], controls: [ref.handle], boundCount: 0, required: [] });
-  return result.states[0]!;
+  return normalizeControlState(result.states[0]!);
 }
 async function inspectCommitFrameFallback(group: CommitFrameGroup): Promise<CommitFormInspection> {
   const states = new Map<ElementRef, ControlState>();
@@ -210,7 +217,7 @@ export async function inspectCommitForm(options: {
         boundCount: group.bound.length,
         required: group.required.map(({ ref }) => ref.handle),
       });
-      for (let index = 0; index < controls.length; index++) states.set(controls[index]!, result.states[index]!);
+      for (let index = 0; index < controls.length; index++) states.set(controls[index]!, normalizeControlState(result.states[index]!));
       if (group.form) {
         formBusy = result.formBusy;
         formValid = result.formValid;
@@ -307,4 +314,10 @@ export function reuseQuestions(controls: ElementInfo[], inputs: InputBinding[]):
     criteria: { ...Object.fromEntries(inputs.map(input => [input.path, { input: input.path, meaning: input.label }])), __none__: 'This control is not a confirmation of any supplied value; leave it unchanged.' },
   }]));
 }
-export const matchesControl = (state: ControlState, expected: ControlState['value']) => state.connected && !state.expanded && JSON.stringify(state.value) === JSON.stringify(expected);
+export const matchesControl = (state: ControlState, expected: ControlState['value']) => {
+  if (!state.connected || state.expanded) return false;
+  if (state.editable && typeof state.value === 'string' && typeof expected === 'string') {
+    return normalizeEditableText(state.value) === normalizeEditableText(expected);
+  }
+  return JSON.stringify(state.value) === JSON.stringify(expected);
+};

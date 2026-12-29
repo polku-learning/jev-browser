@@ -152,7 +152,7 @@ export async function extractPageContent(page: Page, maxChars: number): Promise<
   let title = '';
   const mainFrame = page.mainFrame();
   for (const frame of page.frames()) {
-    const content = await runJevDomInFrame<FrameContentResult>(page, frame, 'JevDOM.readFrameContent()');
+    const content = await runJevDomInFrame<FrameContentResult>(page, frame, runtime => runtime.readFrameContent());
     if (!content) continue;
     if (frame === mainFrame) title = content.title;
     for (const heading of content.headings) {
@@ -268,7 +268,7 @@ async function collectDomDiagnostics(page: Page) {
   let fallbackChildActive: FrameActiveElement | null = null;
 
   for (const frame of pageFrames) {
-    const stats = await runJevDomInFrame<FrameDiagnosticsResult>(page, frame, 'JevDOM.diagnoseFrame()');
+    const stats = await runJevDomInFrame<FrameDiagnosticsResult>(page, frame, runtime => runtime.diagnoseFrame());
     if (!stats) continue;
     if (frame === mainFrame) {
       readyState = stats.readyState;

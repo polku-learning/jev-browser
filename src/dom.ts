@@ -1,8 +1,13 @@
 // Bundled once for evaluation in a frame. It contains no model-generated code.
 import { computeAccessibleName, getRole } from 'dom-accessibility-api';
 import { controlVisible, normalizeText as normalize, visible, visibleText } from './dom-visibility.js';
+import { normalizeEditableText } from './editable-text.js';
 
-const editableHost = (el: Element) => el instanceof HTMLElement && el.isContentEditable && !(el.parentElement instanceof HTMLElement && el.parentElement.isContentEditable);
+const isEditable = (el: Element): el is HTMLElement => el instanceof HTMLElement && el.isContentEditable;
+const editableHost = (el: Element) => isEditable(el) && !(el.parentElement && isEditable(el.parentElement));
+const hasEditableDescendant = (el: Element): boolean =>
+  Array.from(el.querySelectorAll('[contenteditable]')).some(isEditable);
+const PROGRESS_CONTROL_SELECTOR = 'input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"]';
 /** Displayed text of a context group without the text of form controls or editors inside it. */
 const contextText = (el: Element | null | undefined): string => visibleText(el, { excludeValueHosts: true });
 function context(el: Element): string {
@@ -53,7 +58,7 @@ export function describe(el: Element) {
     fillable: isFillable(el),
     ...(['checkbox', 'radio', 'switch'].includes(role) ? { checked: checkedState(el) } : {}),
     ...(isFillable(el)
-      ? { filled: el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value.length > 0 : normalize(el.textContent).length > 0 } : {}),
+      ? { filled: el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value.length > 0 : normalize(normalizeEditableText(el.textContent)).length > 0 } : {}),
     ...(options ? { options, multiple: (el as HTMLSelectElement).multiple } : {}),
   };
   // Exclude mutable input values and unrelated layout; include row identity and actual destinations.
@@ -67,12 +72,12 @@ const maxTextLength = 700;
 const shortened = (text: string) => text.length <= maxTextLength ? text : text.slice(0, /[\uD800-\uDBFF]/.test(text[maxTextLength - 1]!) ? maxTextLength - 1 : maxTextLength);
 /** The same visible text eligibility drives observation and progress waits. */
 function observedText(el: Element, role: string): string | undefined {
-  if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK','INPUT','TEXTAREA','SELECT','OPTION'].includes(el.tagName) || el instanceof HTMLElement && el.isContentEditable) return;
+  if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK','INPUT','TEXTAREA','SELECT','OPTION'].includes(el.tagName) || isEditable(el)) return;
   const hasOwnText = Array.from(el.childNodes).some(n => n.nodeType === Node.TEXT_NODE && normalize(n.textContent));
   const semanticText = ['heading','cell','rowheader','columnheader','definition','term','status','alert'].includes(role) || ['P','DD','DT','TD','TH','OUTPUT'].includes(el.tagName);
   if (!hasOwnText && !semanticText) return;
   const text = visibleText(el);
-  if (text.trim() && !el.querySelector('input,textarea,select,[contenteditable="true"]')) return text;
+  if (text.trim() && !el.querySelector('input,textarea,select') && !hasEditableDescendant(el)) return text;
 }
 
 /** Fixed read-only browser predicate used for local progress waits, never model-authored. */
@@ -115,7 +120,7 @@ export function progressChanged(previous?: string, scopedRoots?: Element[]): str
     if (!isControl) continue;
     const evidence = isVisible ? observedText(el,getRole(el) ?? '') : undefined;
     if (evidence !== undefined) parts.push(['evidence',shortened(evidence)]);
-    if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
+    if (el.matches(PROGRESS_CONTROL_SELECTOR) || isEditable(el))
       parts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : visibleText(el)]);
     else if (isVisible && el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
       parts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),visibleText(el).slice(0,1000)]);
@@ -166,7 +171,7 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
       const text = isVisible ? observedText(el,role) : undefined;
       if (singlePassChange) {
         if (text !== undefined) changeParts.push(['evidence', shortened(text)]);
-        if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
+        if (el.matches(PROGRESS_CONTROL_SELECTOR) || isEditable(el))
           changeParts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : visibleText(el)]);
         else if (isVisible && el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
           changeParts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),visibleText(el).slice(0,1000)]);
@@ -190,7 +195,7 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
   const recordNodes = (explicitRecords ?? [...visited].filter(el => el.matches('tbody tr,[role="row"],li,[role="listitem"],article'))).filter(el => visited.has(el) && visible(el));
   const records = recordNodes.map((el, index) => {
     const parent = recordNodes.findIndex(other => other !== el && other.contains(el) && !recordNodes.some(between => between !== other && between !== el && other.contains(between) && between.contains(el)));
-    return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
+    return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select') && !isEditable(el) && !el.querySelector('input,textarea,select') && !hasEditableDescendant(el), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
   });
   return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
 }
@@ -257,6 +262,10 @@ export function readLocatorValue(el: Element, args: {property:string;attribute?:
     return {text,context:group,role};
   }
   if(args.property==='value'){
+    if(isEditable(el)){
+      const value=normalizeEditableText(el.innerText);
+      return {text:value,value,context:group,role,attribute:'value'};
+    }
     if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||el instanceof HTMLSelectElement&&el.multiple)return {error:'INVALID_ARGUMENT'};
     return {text:el.value,value:el.value,context:group,role,attribute:'value'};
   }

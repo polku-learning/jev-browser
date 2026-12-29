@@ -18,6 +18,7 @@ import {
 } from './rails/arch-self-checks.mjs';
 import {
   checkCommandContracts,
+  checkContentEditableSelectors,
   checkDomBundlePurity,
   checkDomRuntimeIsolation,
   checkLayerBoundaries,
@@ -119,6 +120,31 @@ await check('dom-runtime-isolation', () => {
     checkDomRuntimeIsolation([['src/dom-runtime.ts', 'const init = `${source()}\\nreturn Object.freeze(JevDOM);`;']]),
     [],
     'dom-runtime-isolation must allow function-scoped Object.freeze(JevDOM) handle return',
+  );
+});
+
+await check('contenteditable-selectors', () => {
+  const filesWithSources = srcFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, file), 'utf8')]);
+  assert.deepEqual(checkContentEditableSelectors(filesWithSources), []);
+
+  const syntheticCases = [
+    ['double-quoted true', ['src/dom.ts', 'el.querySelector(\'input,[contenteditable="true"]\');']],
+    ['single-quoted true', ['src/dom.ts', "el.matches(\"[contenteditable='true']\");"]],
+    ['unquoted true', ['src/dom.ts', "el.matches('[contenteditable=true]');"]],
+    ['plaintext-only', ['src/dom.ts', 'el.matches(\'[contenteditable="plaintext-only"]\');']],
+  ];
+  for (const [label, entry] of syntheticCases) {
+    assert.ok(
+      checkContentEditableSelectors([entry]).length > 0,
+      `mutation check (${label}): contenteditable-selectors must reject hardcoded contenteditable value selectors`,
+    );
+  }
+  assert.deepEqual(
+    checkContentEditableSelectors([
+      ['src/dom.ts', "const isEditable = (el: Element) => el instanceof HTMLElement && el.isContentEditable; el.querySelectorAll('[contenteditable]');"],
+    ]),
+    [],
+    'contenteditable-selectors must allow isContentEditable and bare [contenteditable] pre-filter',
   );
 });
 
