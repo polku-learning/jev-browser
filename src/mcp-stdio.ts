@@ -48,6 +48,7 @@ function main(): void {
     values.url,
     capabilities,
     values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined,
+    values['no-structured-content'] ? false : undefined,
   );
 }
 

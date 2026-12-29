@@ -26,7 +26,7 @@ export function assertNoMcpPositionals(positionals: readonly string[]): void {
 }
 
 /** The official SDK owns transport and protocol; browser launch is lazy. */
-export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: string, capabilities?: readonly Capability[], toolProfile?: ToolProfile): void {
+export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: string, capabilities?: readonly Capability[], toolProfile?: ToolProfile, structuredContent?: boolean): void {
   let browser: Promise<JevBrowser> | undefined;
   let ownedBrowser: JevBrowser | undefined;
   let closing = false;
@@ -62,7 +62,7 @@ export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: s
   };
   const report = (error: unknown) => { reportStdioError(error); };
   const handle = serveStdio(() => {
-    const server = createMcpServer(getBrowser, { screenOnly: options.screenOnly, capabilities, vision: options.vision !== undefined, toolProfile });
+    const server = createMcpServer(getBrowser, { screenOnly: options.screenOnly, capabilities, vision: options.vision !== undefined, toolProfile, structuredContent });
     server.server.onclose = () => { void closeBrowser().catch(report); };
     return server;
   }, { onerror: report });

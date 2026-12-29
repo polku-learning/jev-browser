@@ -74,6 +74,7 @@ Options:
   --model NAME  --provider jev|openai  --base-url URL  --idle-timeout-ms N  --help  --version
   --trajectory-file FILE  --decision-cache-file FILE (.json or .sqlite/.db)
   --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
+  --no-structured-content      Omit structuredContent from MCP tool responses to avoid payload duplication
   --block-resources LIST       Abort resource types for speed (image,font,media,stylesheet,other)
   --allowed-domains LIST       Allow navigation only to listed hosts (exact or *.domain.tld)
   --allow-unverified-redirects With --allowed-domains/--safety-policy-file on firefox/webkit only:
@@ -136,7 +137,13 @@ async function main(): Promise<void> {
   }
   if (name === 'mcp') {
     assertNoMcpPositionals(words);
-    startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined);
+    startMcpStdio(
+      options,
+      values.url,
+      capabilities,
+      values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined,
+      values['no-structured-content'] ? false : undefined,
+    );
     return;
   }
   if (name === 'sessions') { await write({ ok: true, result: await listSessions() }); return; }
