@@ -191,24 +191,31 @@ export function visible(el: Element): boolean {
 }
 
 /**
- * Preserves legitimate screen-reader-only native checkboxes and radios paired with a visible label,
- * while rejecting hidden inputs inside hidden containers or without any visible label.
+ * Returns the first visible associated `<label>` for a visually hidden native checkbox or radio,
+ * or `null` when the element is strictly visible, not a checkable input, inside a hidden container,
+ * or has no visible `HTMLLabelElement` with `label.control === el`.
  */
-function isLabeledHiddenCheckable(el: Element): boolean {
-  if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return false;
-  if (inert(el) || isInaccessible(el) || el.getClientRects().length === 0) return false;
+export function hiddenCheckableLabel(el: Element): HTMLLabelElement | null {
+  if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return null;
+  if (inert(el) || isInaccessible(el) || el.getClientRects().length === 0) return null;
+  if (visible(el)) return null;
   const parent = parentAcrossShadow(el);
-  if (parent && isVisuallyHidden(parent)) return false;
-  if (el.labels && Array.from(el.labels).some(label => visible(label))) return true;
-  const labelledBy = el.getAttribute('aria-labelledby');
-  if (labelledBy) {
-    const root = el.getRootNode() as Document | ShadowRoot;
-    for (const id of labelledBy.split(/\s+/).filter(Boolean)) {
-      const target = root.getElementById?.(id);
-      if (target && target !== el && visible(target)) return true;
+  if (parent && isVisuallyHidden(parent)) return null;
+  if (!el.labels) return null;
+  for (const label of Array.from(el.labels)) {
+    if (label instanceof HTMLLabelElement && label.control === el && visible(label)) {
+      return label;
     }
   }
-  return false;
+  return null;
+}
+
+/**
+ * Preserves legitimate screen-reader-only native checkboxes and radios paired with a visible `<label>`,
+ * while rejecting hidden inputs inside hidden containers, unlabeled inputs, or `aria-labelledby`-only inputs.
+ */
+function isLabeledHiddenCheckable(el: Element): boolean {
+  return hiddenCheckableLabel(el) !== null;
 }
 
 /** Control eligibility: strictly visible elements plus sr-only checkboxes/radios with a visible label. */

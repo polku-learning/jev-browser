@@ -262,6 +262,8 @@ describe('DOM visual visibility & filtered text walker security rails', () => {
         <input id="sr-radio" type="radio" name="plan" style="opacity: 0; position: absolute" checked>
         <label for="sr-radio">Annual billing</label>
         <input id="orphan-hidden-check" type="checkbox" style="opacity: 0" aria-label="SPOOF_ORPHAN_CHECK">
+        <span id="aria-lbl-text">Aria labelledby only</span>
+        <input id="aria-labelledby-check" type="checkbox" class="sr-only" aria-labelledby="aria-lbl-text">
         <div style="opacity: 0">
           <label><input id="hidden-parent-check" type="checkbox"><span>SPOOF_HIDDEN_FORM_CHECK</span></label>
         </div>
@@ -271,6 +273,11 @@ describe('DOM visual visibility & filtered text walker security rails', () => {
     const snap = await core.snapshot();
 
     assertNoLeak(snap, ['SPOOF_FORM_HELPER', 'SPOOF_ORPHAN_CHECK', 'SPOOF_HIDDEN_FORM_CHECK']);
+    assert.equal(
+      snap.elements.some(el => el.role === 'checkbox' && el.name === 'Aria labelledby only'),
+      false,
+      'aria-labelledby-only hidden checkbox without a visible <label> must be excluded from snapshot.elements',
+    );
 
     const srCheck = snap.elements.find(el => el.role === 'checkbox' && el.name === 'Accept terms');
     const srRadio = snap.elements.find(el => el.role === 'radio' && el.name === 'Annual billing');
@@ -285,6 +292,14 @@ describe('DOM visual visibility & filtered text walker security rails', () => {
     });
     assert.equal(checkState.status, 'passed');
     assert.equal(checkState.usage.requests, 0);
+
+    await assert.rejects(
+      core.assertSemantic({
+        actual: { locator: page.locator('#aria-labelledby-check'), property: 'checked' },
+        expected: 'false',
+      }),
+      { code: 'SEMANTIC_NO_MATCH' },
+    );
 
     await assert.rejects(
       core.assertSemantic({

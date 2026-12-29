@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ElementHandle, Frame, Locator, Page, Route } from 'playwright-core';
 import { BrowserError } from './errors.js';
+import { clickOrActivateHiddenCheckable, setCheckedOrActivateHiddenCheckable } from './checkable-activation.js';
 import { normalizeEditableText } from './editable-text.js';
 import { publicURL } from './observation.js';
 import { BrowserEvents } from './browser-events.js';
@@ -244,7 +245,7 @@ export class NativeBrowser extends BrowserEvents {
       switch (c.command) {
         case 'click': {
           const direct = (!c.button || c.button === 'left') && await isDirectFileChooserTarget(target);
-          await target.click({ ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers });
+          await clickOrActivateHiddenCheckable(target, { ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers });
           this.noteChooserTrigger(direct);
           break;
         }
@@ -256,7 +257,7 @@ export class NativeBrowser extends BrowserEvents {
           this.noteChooserTrigger(direct);
           break;
         }
-        case 'check': await target.setChecked(c.checked,time); break;
+        case 'check': await setCheckedOrActivateHiddenCheckable(target,c.checked,time); break;
         case 'select_option': await target.selectOption(c.indices ? c.indices.map(index=>({index})) : c.by==='label' ? c.values!.map(label=>({label})) : c.by==='value' ? c.values!.map(value=>({value})) : c.values!,time); break;
         default: throw new BrowserError('INVALID_ARGUMENT','This command is not an element primitive.');
       }
@@ -283,7 +284,7 @@ export class NativeBrowser extends BrowserEvents {
         return this.action(async () => {
           for (const { field, target } of fields) {
             op.signal.throwIfAborted();
-            if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await target.setChecked(field.value, time); }
+            if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await setCheckedOrActivateHiddenCheckable(target, field.value, time); }
             else if (field.type === 'combobox') { if (typeof field.value === 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Combobox values must be strings.'); await target.selectOption(field.value, time); }
             else { if (typeof field.value !== 'string') throw new BrowserError('INVALID_ARGUMENT', 'Text values must be strings.'); await fillRobust(target, field.value, time); }
           }
