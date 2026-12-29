@@ -5,7 +5,7 @@ export { JevBrowser } from './browser.js';
 export { JevDecisionEngine } from './decision.js';
 export { OpenAIDecisionEngine, createDecisionEngine } from './openai-decision.js';
 export type { OpenAIDecisionOptions } from './openai-decision.js';
-export type { DecisionChoiceQuestion, DecisionEngine, DecisionFetch, DecisionJson, DecisionRequest, DecisionResult, DecisionState, DecisionUsage, JevOptions } from './decision.js';
+export type { DecisionChoiceQuestion, DecisionEngine, DecisionFetch, DecisionJson, DecisionRequest, DecisionResult, DecisionState, DecisionUsage, JevOptions, PreparedDecisionRequest } from './decision.js';
 export { BrowserError } from './errors.js';
 export type { BrowserErrorCode, BrowserErrorOptions } from './errors.js';
 export { screenSchema } from './screen.js';
@@ -28,7 +28,7 @@ export type { TieredDecisionOptions, TieredDecisionStats } from './tiered-decisi
 export { exportPlaywrightCode } from './codegen.js';
 export type { PlaywrightCodegenOptions } from './codegen.js';
 export { diffSnapshots } from './snapshot-diff.js';
-export type { SnapshotDiff, ElementChange } from './snapshot-diff.js';
+export type { SnapshotDiff, ElementChange, ElementOptionSummary } from './snapshot-diff.js';
 export { renderRunReportHtml, writeRunReport } from './report.js';
 export type { RunReportMeta } from './report.js';
 export { pageFingerprint, actTrajectoryKeyFor } from './trajectory.js';

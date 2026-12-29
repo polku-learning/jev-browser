@@ -1,3 +1,6 @@
+import { installNodeRuntime } from './browser/node-runtime.js';
+installNodeRuntime();
+
 export {
   DEFAULT_MAX_TRACE_STEPS,
   faultLookupKey,
@@ -19,7 +22,9 @@ export type {
 
 export {
   diffStates,
+  diffStatesWithMeta,
   formatTraceFailure,
+  MAX_DIFF_ITEMS,
   sanitizeFailure,
   sanitizeUrl,
 } from './trace/diagnostics.js';
@@ -29,6 +34,7 @@ export type {
   TraceFieldDiff,
   TraceFieldDiffReason,
   TraceReplayFailure,
+  TraceStateDiffResult,
 } from './trace/diagnostics.js';
 
 export {
