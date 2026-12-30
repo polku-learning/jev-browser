@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { JevBrowser, SystemOneScreenJudge, judgeFromScreen } from '../dist/index.js';
 
@@ -37,6 +38,36 @@ test('all items go in one request with the image and page content; per-item prob
   assert.equal(result.usage.input_tokens, 42); assert.equal(result.model, 'fixture-omni');
   assert.match(result.evidence.frames[0].sha256, /^[a-f0-9]{64}$/);
   assert.equal(result.evidence.page, 'text');
+});
+
+test('judgeFromScreen evidence describes the frame sent to the judge despite later caller observation updates', async () => {
+  const original = screen();
+  const expected = {
+    observationId: original.observationId,
+    viewport: { ...original.viewport },
+    frames: [{ capturedAt: original.frames[0].capturedAt,
+      sha256: createHash('sha256').update(Buffer.from(png, 'base64')).digest('hex') }],
+  };
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  const result = judgeFromScreen(original, { items: { a: 'A?' } }, { judge: {
+    async judge(input) {
+      started.resolve(input);
+      return response.promise;
+    },
+  } });
+  const input = await started.promise;
+  assert.deepEqual(input.images, [{ data: png, mimeType: 'image/png' }]);
+  original.observationId = 'obs-2';
+  original.viewport.width = 2;
+  original.frames[0] = { ...original.frames[0], data: Buffer.from('new synthetic frame').toString('base64'),
+    capturedAt: '2026-01-01T00:00:01.000Z' };
+  response.resolve({ probabilities: { a: 0.9 } });
+  const { evidence, passed } = await result;
+  assert.equal(passed, true);
+  assert.equal(evidence.observationId, expected.observationId);
+  assert.deepEqual(evidence.viewport, expected.viewport);
+  assert.deepEqual(evidence.frames, expected.frames);
 });
 
 test('thresholds: configured default, request override and per-item override', async () => {
