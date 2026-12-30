@@ -6,6 +6,8 @@ const WHITESPACE_RE = /\s+/g;
 const MAX_COMPACT_OPTIONS = 8;
 const MAX_COMPACT_OPTION_TEXT = 40;
 const MAX_DIFF_OPTION_ITEMS = 4;
+const MAX_COMPACT_TEXT_LINES = 60;
+const MAX_COMPACT_TEXT_CHARS = 160;
 
 /** Collapses newlines, control characters, and runs of whitespace into single spaces so values stay on one line. */
 function sanitizeSingleLine(value: string): string {
@@ -103,12 +105,30 @@ export function formatCompactSnapshot(snapshot: Snapshot): {
   truncated: boolean;
   truncatedElements: boolean;
   truncatedTexts: boolean;
+  omittedVisibleTexts?: number;
+  clippedTextCount?: number;
   busy: boolean;
   scroll?: Snapshot['scroll'];
   elementCount: number;
   textCount: number;
   compact: string;
 } {
+  const allVisibleTexts = snapshot.texts.filter(t => !t.attribute && t.text.trim());
+  const visibleTexts = allVisibleTexts.slice(0, MAX_COMPACT_TEXT_LINES);
+  const omittedVisibleTexts = allVisibleTexts.length - visibleTexts.length;
+  let clippedTextCount = 0;
+  const formattedTextLines: string[] = [];
+  for (const t of visibleTexts) {
+    const singleLine = sanitizeSingleLine(t.text);
+    const clipped = singleLine.length > MAX_COMPACT_TEXT_CHARS;
+    if (clipped) clippedTextCount++;
+    const clean = clipped ? `${singleLine.slice(0, MAX_COMPACT_TEXT_CHARS)}...` : singleLine;
+    formattedTextLines.push(`${sanitizeFlagValue(t.role)}: ${clean}`);
+  }
+  const truncatedElements = Boolean(snapshot.truncatedElements);
+  const truncatedTexts = Boolean(snapshot.truncatedTexts || omittedVisibleTexts > 0 || clippedTextCount > 0);
+  const truncated = Boolean(snapshot.truncated || truncatedElements || truncatedTexts);
+
   const lines: string[] = [];
   const headerState: string[] = [];
   if (snapshot.busy) headerState.push('busy');
@@ -117,33 +137,30 @@ export function formatCompactSnapshot(snapshot: Snapshot): {
     const maxY = Number.isFinite(snapshot.scroll.maxY) ? Math.round(snapshot.scroll.maxY) : 0;
     headerState.push(`scroll=${y}/${maxY}`);
   }
-  if (snapshot.truncatedElements) headerState.push('truncatedElements');
-  if (snapshot.truncatedTexts) headerState.push('truncatedTexts');
-  if (!snapshot.truncatedElements && !snapshot.truncatedTexts && snapshot.truncated) headerState.push('truncated');
+  if (truncatedElements) headerState.push('truncatedElements');
+  if (truncatedTexts) headerState.push('truncatedTexts');
+  if (!truncatedElements && !truncatedTexts && truncated) headerState.push('truncated');
   const headerSuffix = headerState.length ? ` [${headerState.join(', ')}]` : '';
   lines.push(`# ${sanitizeSingleLine(snapshot.title) || '(untitled)'} (${sanitizeSingleLine(snapshot.url)})${headerSuffix}`);
   if (snapshot.elements.length) {
     lines.push('## Controls');
     for (const el of snapshot.elements) lines.push(formatElementLine(el));
   }
-  if (snapshot.texts.length) {
-    const visibleTexts = snapshot.texts
-      .filter(t => !t.attribute && t.text.trim())
-      .slice(0, 60);
-    if (visibleTexts.length) {
-      lines.push('## Text');
-      for (const t of visibleTexts) {
-        const clean = sanitizeSingleLine(t.text).slice(0, 160);
-        lines.push(`${sanitizeFlagValue(t.role)}: ${clean}`);
-      }
+  if (formattedTextLines.length) {
+    lines.push('## Text');
+    for (const line of formattedTextLines) lines.push(line);
+    if (omittedVisibleTexts > 0) {
+      lines.push(`# +${omittedVisibleTexts} more visible text line${omittedVisibleTexts === 1 ? '' : 's'} omitted in compact view (use format:"full" or scope for all text)`);
     }
   }
   return {
     url: snapshot.url,
     title: snapshot.title,
-    truncated: Boolean(snapshot.truncated),
-    truncatedElements: Boolean(snapshot.truncatedElements),
-    truncatedTexts: Boolean(snapshot.truncatedTexts),
+    truncated,
+    truncatedElements,
+    truncatedTexts,
+    ...(omittedVisibleTexts > 0 ? { omittedVisibleTexts } : {}),
+    ...(clippedTextCount > 0 ? { clippedTextCount } : {}),
     busy: Boolean(snapshot.busy),
     ...(snapshot.scroll ? { scroll: snapshot.scroll } : {}),
     elementCount: snapshot.elements.length,

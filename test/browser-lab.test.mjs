@@ -200,7 +200,16 @@ test('browser_perf_audit measures vitals, FPS, mobile throttling, and compares a
 
   const first = await client.callTool({ name: 'browser_perf_audit', arguments: { sampleFpsMs: 150, throttle: 'mobile' } });
   assert.notEqual(first.isError, true);
-  assert.equal(first.structuredContent.throttle, 'mobile');
+  const browserName = browser.browserType().name();
+  if (browserName === 'chromium') {
+    assert.equal(first.structuredContent.throttle, 'mobile');
+    assert.equal(first.structuredContent.requestedThrottle, undefined);
+    assert.equal(first.structuredContent.throttleWarning, undefined);
+  } else {
+    assert.equal(first.structuredContent.throttle, 'none');
+    assert.equal(first.structuredContent.requestedThrottle, 'mobile');
+    assert.ok(first.structuredContent.throttleWarning?.includes('unthrottled'));
+  }
   assert.ok(first.structuredContent.animation.fps > 0);
   assert.equal(first.structuredContent.diff, undefined);
 
