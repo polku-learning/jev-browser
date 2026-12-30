@@ -87,3 +87,16 @@ test('234 fill_form revalidates after reorder and does not fill wrong row', asyn
   await assert.rejects(new sdk.JevBrowser({page}).native({command:'fill_form',fields:[{ref:qa.id,type:'textbox',value:'1'},{ref:qb.id,type:'textbox',value:'2'}]}),{code:'STALE_TARGET'});
   assert.equal(await page.locator('#qb').inputValue(),'');
 });
+
+test('230 scoped and whole snapshot include visible busy regions inside open ShadowRoot', async()=>{
+  const page=await (await browser.newContext()).newPage();
+  await page.setContent(`<main id="work"><div id="host"></div><button>Use</button></main>
+<aside aria-busy="true" hidden></aside>
+<script>host.attachShadow({mode:'open'}).innerHTML='<section aria-busy="true"><button>Loading items</button></section>'</script>`);
+  const core=new sdk.JevBrowser({page});
+  const scoped=await core.snapshot({scope:'#work'});
+  const whole=await core.snapshot();
+  assert.equal(scoped.busy,true);
+  assert.equal(whole.busy,true);
+  await core.close();
+});

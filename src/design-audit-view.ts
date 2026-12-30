@@ -70,9 +70,17 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     return [r, g, b, Math.max(0, Math.min(1, alpha))];
   };
 
-  const blendOver = (fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] => {
-    const a = Math.max(0, Math.min(1, fg[3]));
-    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+  const over = (src: [number, number, number, number], dst: [number, number, number, number]): [number, number, number, number] => {
+    const sa = Math.max(0, Math.min(1, src[3]));
+    const da = Math.max(0, Math.min(1, dst[3]));
+    const outA = sa + da * (1 - sa);
+    if (outA <= 0) return [0, 0, 0, 0];
+    return [
+      (src[0] * sa + dst[0] * da * (1 - sa)) / outA,
+      (src[1] * sa + dst[1] * da * (1 - sa)) / outA,
+      (src[2] * sa + dst[2] * da * (1 - sa)) / outA,
+      outA,
+    ];
   };
 
   const composedParent = (el: Element): Element | null => {
@@ -80,26 +88,39 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     return el.assignedSlot ?? el.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
   };
 
-  const resolveEffectiveBg = (el: Element): [number, number, number] | null => {
-    const layers: Array<[number, number, number, number]> = [];
+  const resolveCompositedText = (el: Element, fgRaw: [number, number, number, number]): { fg: [number, number, number]; bg: [number, number, number] } | null => {
+    let bgBuf: [number, number, number, number] = [0, 0, 0, 0];
+    let fgBuf: [number, number, number, number] = fgRaw;
     let cur: Element | null = el;
-    let base: [number, number, number] | null = null;
     while (cur) {
       const st = window.getComputedStyle(cur);
+      let bg: [number, number, number, number] = [0, 0, 0, 0];
       if (st.display !== 'contents') {
         if (st.backgroundImage && st.backgroundImage !== 'none') return null;
-        const bg = parseRgba(st.backgroundColor);
-        if (!bg) return null;
-        if (bg[3] > 0) {
-          if (bg[3] >= 0.999) { base = [bg[0], bg[1], bg[2]]; break; }
-          layers.push(bg);
-        }
+        const parsed = parseRgba(st.backgroundColor);
+        if (!parsed) return null;
+        bg = parsed;
       }
+      const opacityRaw = Number(st.opacity);
+      const opacity = Number.isFinite(opacityRaw) ? Math.max(0, Math.min(1, opacityRaw)) : 1;
+      if (cur === el) {
+        bgBuf = bg;
+        fgBuf = over(fgRaw, bg);
+      } else {
+        bgBuf = over(bgBuf, bg);
+        fgBuf = over(fgBuf, bg);
+      }
+      bgBuf = [bgBuf[0], bgBuf[1], bgBuf[2], bgBuf[3] * opacity];
+      fgBuf = [fgBuf[0], fgBuf[1], fgBuf[2], fgBuf[3] * opacity];
       cur = composedParent(cur);
     }
-    let acc: [number, number, number] = base ?? (scheme === 'dark' ? [18, 18, 18] : [255, 255, 255]);
-    for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i]!, acc);
-    return acc;
+    const base: [number, number, number, number] = scheme === 'dark' ? [18, 18, 18, 1] : [255, 255, 255, 1];
+    const bgFinal = over(bgBuf, base);
+    const fgFinal = over(fgBuf, base);
+    return {
+      fg: [fgFinal[0], fgFinal[1], fgFinal[2]],
+      bg: [bgFinal[0], bgFinal[1], bgFinal[2]],
+    };
   };
 
   const relLuminance = (r: number, g: number, b: number) => {
@@ -138,6 +159,8 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     clipY: boolean;
     warnX: boolean;
     warnY: boolean;
+    probeX: boolean;
+    probeY: boolean;
   };
   const clipsText = (overflow: string) => overflow === 'hidden' || overflow === 'clip';
   const clipBoxOf = (el: Element, st: CSSStyleDeclaration): ClipBox | null => {
@@ -162,11 +185,15 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       bottom = (border ? bounds.bottom : bottom - (content ? padding(st.paddingBottom) * scaleY : 0)) + outset * scaleY;
     }
     const clamped = Number.parseInt(st.getPropertyValue('-webkit-line-clamp') || st.getPropertyValue('line-clamp'), 10) > 0;
-    const mixed = (st.overflowX === 'clip' && st.overflowY === 'visible') || (st.overflowY === 'clip' && st.overflowX === 'visible');
+    const mixedX = st.overflowX === 'clip' && st.overflowY === 'visible';
+    const mixedY = st.overflowY === 'clip' && st.overflowX === 'visible';
+    const mixed = mixedX || mixedY;
     return {
       el, left, top, right, bottom, clipX, clipY,
       warnX: !mixed && clipX && clipsText(st.overflowX) && !clamped,
       warnY: !mixed && clipY && clipsText(st.overflowY) && !clamped,
+      probeX: mixedX && clipX && clipsText(st.overflowX) && !clamped,
+      probeY: mixedY && clipY && clipsText(st.overflowY) && !clamped,
     };
   };
 
@@ -175,6 +202,13 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       if (cur === ancestor) return true;
     }
     return false;
+  };
+
+  const mixedOverflowObserved = (el: Element, x: number, y: number): boolean => {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) return false;
+    if (isComposedAncestor(el, hit)) return false;
+    return isComposedAncestor(hit, el);
   };
 
   const observeText = () => {
@@ -209,8 +243,20 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
           rendered.add(el);
           let { left, right, top, bottom } = rect;
           for (const clip of clips) {
-            const x = clip.warnX && (left < clip.left - 3 || right > clip.right + 3);
-            const y = clip.warnY && (top < clip.top - 3 || bottom > clip.bottom + 3);
+            let x = clip.warnX && (left < clip.left - 3 || right > clip.right + 3);
+            let y = clip.warnY && (top < clip.top - 3 || bottom > clip.bottom + 3);
+            if (!x && clip.probeX && st.pointerEvents !== 'none' && (left < clip.left - 3 || right > clip.right + 3)) {
+              const px = left < clip.left - 3
+                ? left + Math.min(2, (clip.left - left) / 2)
+                : right - Math.min(2, (right - clip.right) / 2);
+              x = mixedOverflowObserved(el, px, (top + bottom) / 2);
+            }
+            if (!y && clip.probeY && st.pointerEvents !== 'none' && (top < clip.top - 3 || bottom > clip.bottom + 3)) {
+              const py = top < clip.top - 3
+                ? top + Math.min(2, (clip.top - top) / 2)
+                : bottom - Math.min(2, (bottom - clip.bottom) / 2);
+              y = mixedOverflowObserved(el, (left + right) / 2, py);
+            }
             if (x || y) {
               const prev = clipped.get(clip.el);
               clipped.set(clip.el, { x: x || Boolean(prev?.x), y: y || Boolean(prev?.y) });
@@ -251,11 +297,11 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
   const interactiveRects: Array<{ el: Element; sel: string; rect: DOMRect }> = [];
 
   const isInertHidden = (el: Element): boolean => {
+    let inert = false;
     for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
-      if (cur.hasAttribute('inert')) {
-        const st = window.getComputedStyle(cur);
-        if (Number(st.opacity) === 0 || st.pointerEvents === 'none') return true;
-      }
+      const st = window.getComputedStyle(cur);
+      if (cur.hasAttribute('inert')) inert = true;
+      if (inert && Number(st.opacity) === 0) return true;
     }
     return false;
   };
@@ -316,15 +362,9 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       }
       const fgRaw = parseRgba(style.color);
       if (fgRaw && fgRaw[3] > 0) {
-        const bg = resolveEffectiveBg(el);
-        if (bg !== null) {
-          let opacityFactor = 1;
-          for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
-            const v = Number(window.getComputedStyle(cur).opacity);
-            if (Number.isFinite(v)) opacityFactor *= Math.max(0, Math.min(1, v));
-          }
-          const fgAlpha = fgRaw[3] * opacityFactor;
-          const fg: [number, number, number] = fgAlpha < 0.999 ? blendOver([fgRaw[0], fgRaw[1], fgRaw[2], fgAlpha], bg) : [fgRaw[0], fgRaw[1], fgRaw[2]];
+        const colors = resolveCompositedText(el, fgRaw);
+        if (colors !== null) {
+          const { fg, bg } = colors;
           const ratio = contrastRatio(fg, bg);
           const isLarge = fontSize >= 24 || (Number(style.fontWeight) >= 700 && fontSize >= 18.667);
           const threshold = isLarge ? 3.0 : 4.5;
@@ -396,7 +436,12 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       const names = st.animationName.split(',').map(v => v.trim());
       const durations = st.animationDuration.split(',').map(v => Number.parseFloat(v.trim()));
       const states = st.animationPlayState.split(',').map(v => v.trim());
-      const running = names.some((name, i) => name && name !== 'none' && states[i] === 'running' && (durations[i] ?? 0) > 0.05);
+      const running = names.some((name, i) => {
+        if (!name || name === 'none') return false;
+        const duration = durations[i % durations.length] ?? 0;
+        const state = states[i % states.length];
+        return state === 'running' && duration > 0.05;
+      });
       if (running) {
         push({
           kind: 'reduced_motion_ignored', severity: 'warning', selector: shortSelector(el),

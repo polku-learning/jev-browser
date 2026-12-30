@@ -18,6 +18,24 @@ test('normalizeEditableText preserves meaningful ZWJ and ZWNJ in multilingual an
   assert.equal(normalizeEditableText('می\u200Cروم'), 'می\u200Cروم');
   assert.equal(normalizeEditableText('Hello world'), 'Hello world');
   assert.equal(normalizeEditableText('\u200B'), '');
+  assert.equal(normalizeEditableText('Alpha\u200BBeta'), 'Alpha\u200BBeta');
+  assert.equal(normalizeEditableText('\u200B\n\n'), '');
+});
+
+test('native value assertion preserves embedded U+200B contenteditable text', async t => {
+  const page = await browser.newPage();
+  await page.setContent('<div id=zwsp role=textbox contenteditable>Alpha&#x200b;Beta</div><div id=plain role=textbox contenteditable>AlphaBeta</div>');
+  const core = new JevBrowser({ page, engine: engine(() => '__none__') });
+  t.after(async () => {
+    await core.close();
+    await page.close();
+  });
+  await core.native({ command: 'assert', target: '#zwsp', property: 'value', expected: 'Alpha\u200BBeta' });
+  await core.native({ command: 'assert', target: '#plain', property: 'value', expected: 'AlphaBeta' });
+  await assert.rejects(
+    () => core.native({ command: 'assert', target: '#zwsp', property: 'value', expected: 'AlphaBeta' }, { timeoutMs: 300 }),
+    { code: 'ASSERTION_FAILED' },
+  );
 });
 
 test('normalizeEditableText strips zero-width placeholders, normalizes NBSP/CRLF, and trims trailing empty block lines', () => {

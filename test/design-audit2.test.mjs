@@ -88,27 +88,83 @@ test('design_audit ignores defects in an inert opacity-zero subtree (#319)', asy
   assert.equal(result.runs[0].issues.length, 0);
 });
 
-test('design_audit does not invent a clip warning for mixed-axis overflow (#317)', async t => {
+test('design_audit reports mixed-axis clipping only when actual paint is clipped (#317)', async t => {
   const browser = await fixtureBrowser();
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
   t.after(async () => { await context.close(); await browser.close(); });
   await page.setContent(`
-    <style>body{margin:0;background:white;font:16px/20px sans-serif}
+    <style>body{margin:0;background:#fff;color:#111;font:16px/20px sans-serif}
     .c{width:140px;height:20px;margin-left:60px;margin-bottom:50px;white-space:nowrap;overflow-clip-margin:20px}
-    .c span{position:relative;left:-12px;background:red;color:red}</style>
+    .c span{position:relative;left:-12px;background:white;color:#111}</style>
     <div id="mixed" class="c" style="overflow-x:clip;overflow-y:visible"><span>Clipped?</span></div>
     <div id="dual" class="c" style="overflow:clip"><span>Clipped?</span></div>
   `);
-  const dualHit = await page.evaluate(() => {
-    const line = document.querySelector('#dual span');
-    const rect = line.getBoundingClientRect();
-    const hit = document.elementFromPoint(rect.left + 2, rect.top + rect.height / 2);
-    return hit === line || line.contains(hit);
+  const hits = await page.evaluate(() => {
+    const hit = id => {
+      const line = document.querySelector('#' + id + ' span');
+      const rect = line.getBoundingClientRect();
+      const found = document.elementFromPoint(rect.left + 2, rect.top + rect.height / 2);
+      return found === line || line.contains(found);
+    };
+    return { mixed: hit('mixed'), dual: hit('dual') };
   });
   const result = await runDesignAudit(page, { maxIssues: 100 });
+  const expected = [];
+  if (!hits.mixed) expected.push('#mixed');
+  if (!hits.dual) expected.push('#dual');
   assert.deepEqual(
     result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector),
-    dualHit ? [] : ['#dual']
+    expected
   );
+});
+
+test('design_audit repeats shorter animation lists across animation names (#323)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>@keyframes shift{from{transform:translateX(0px)}to{transform:translateX(60px)}}
+    .card{width:100px;height:44px}
+    #repeat{animation-name:none,shift;animation-duration:2s;animation-play-state:running;animation-iteration-count:infinite;animation-timing-function:linear}
+    #explicit{animation-name:none,shift;animation-duration:0s,2s;animation-play-state:paused,running;animation-iteration-count:1,infinite;animation-timing-function:linear}</style>
+    <div id=repeat class=card>Repeat list</div><div id=explicit class=card>Explicit list</div>
+  `);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const result = await runDesignAudit(page);
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'reduced_motion_ignored').map(i => i.selector), ['#repeat', '#explicit']);
+  await page.emulateMedia({ reducedMotion: null });
+});
+
+test('design_audit composites group opacity over both background and text (#320)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;background:white;color:#111;font:16px/20px sans-serif}
+    .group{width:200px;height:40px;background:black;opacity:.5;color:white;font:20px/30px sans-serif}
+    .normal{width:200px;height:40px;background:black;color:white;font:20px/30px sans-serif}</style>
+    <div class=group id=group><span id=group-text>MMMM</span></div>
+    <div class=normal id=opaque>MMMM</div>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#group-text']);
+});
+
+test('design_audit keeps visible text warnings inside inert pointer-events-none ancestors (#319)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <body style="background:white">
+    <p id=inert inert style="pointer-events:none;color:#ccc;font-size:8px">Visible but noninteractive text</p>
+    <p id=plain style="color:#ccc;font-size:8px">Plain equivalent</p>
+    </body>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'tiny_font').map(i => i.selector), ['#inert', '#plain']);
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#inert', '#plain']);
 });

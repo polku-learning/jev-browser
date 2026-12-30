@@ -237,12 +237,11 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
     const parent = recordNodes.findIndex(other => other !== el && composedContains(other, el) && !recordNodes.some(between => between !== other && between !== el && composedContains(other, between) && composedContains(between, el)));
     return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select') && !isEditable(el) && !el.querySelector('input,textarea,select') && !hasEditableDescendant(el), context: normalize(composedContextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || composedContains(el, node) ? [i] : []) };
   });
-  const busyCandidates = scopedRoots?.length ? new Set<Element>() : new Set<Element>(Array.from(document.querySelectorAll('[aria-busy="true"]')));
+  const busyCandidates = new Set<Element>(visited);
   if (scopedRoots?.length) {
     for (const root of scopedRoots) {
       let node: Element | null = root;
       while (node) { busyCandidates.add(node); node = parentAcrossShadow(node); }
-      for (const el of [root, ...root.querySelectorAll('*')]) busyCandidates.add(el);
     }
   }
   const busy = [...busyCandidates].some(el => el.getAttribute('aria-busy') === 'true' && visible(el) && !(excludedRoots?.length && withinSemanticRoots(el, excludedRoots)));
