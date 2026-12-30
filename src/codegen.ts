@@ -71,8 +71,7 @@ function decodePointerSegments(pointer: string): string[] {
 
 function stepValueKey(step: TrajectoryStep): string | undefined {
   if (!step.locator || !step.valueKey) return undefined;
-  if (step.kind === 'fill') return step.valueKey;
-  if (step.kind === 'select' && !step.options?.length && !step.option) return step.valueKey;
+  if (step.kind === 'fill' || step.kind === 'select') return step.valueKey;
   return undefined;
 }
 
@@ -134,6 +133,9 @@ function stepToLine(
     case 'fill': return `await ${loc}.fill(${valueExpression(stepValueKey(step), valuesVar, helperName, inlinePointer)});`;
     case 'press': return `await ${loc}.press(${quote(redactString(step.key ?? 'Enter'))});`;
     case 'select': {
+      if (stepValueKey(step)) {
+        return `await ${loc}.selectOption(${valueExpression(stepValueKey(step), valuesVar, helperName, inlinePointer)});`;
+      }
       if (step.options?.length) {
         return `await ${loc}.selectOption(${JSON.stringify(step.options.map(o => ({ label: redactString(o.label) })))});`;
       }

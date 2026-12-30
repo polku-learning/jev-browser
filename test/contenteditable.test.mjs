@@ -13,6 +13,13 @@ after(async () => {
   await browser?.close();
 });
 
+test('normalizeEditableText preserves meaningful ZWJ and ZWNJ in multilingual and emoji text', () => {
+  assert.equal(normalizeEditableText('👩\u200D🔬'), '👩\u200D🔬');
+  assert.equal(normalizeEditableText('می\u200Cروم'), 'می\u200Cروم');
+  assert.equal(normalizeEditableText('Hello world'), 'Hello world');
+  assert.equal(normalizeEditableText('\u200B'), '');
+});
+
 test('normalizeEditableText strips zero-width placeholders, normalizes NBSP/CRLF, and trims trailing empty block lines', () => {
   assert.equal(normalizeEditableText('\u200B\u200C\u200D\uFEFF'), '');
   assert.equal(normalizeEditableText('Hello\u00A0world\r\n\r\n'), 'Hello world');

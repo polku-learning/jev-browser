@@ -16,6 +16,16 @@ async function setupBrowser(t) {
   return { page, core };
 }
 
+test('readPage does not insert spaces inside words split only by inline markup', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent('<main><h1>利用<em>者</em>登録</h1><p>inter<strong>national</strong> course</p><p>separate <span>block</span></p></main>');
+  const result = await core.readPage();
+  assert.ok(result.headings.includes('利用者登録'));
+  assert.ok(result.text.includes('international course'));
+  assert.ok(!result.text.includes('inter national'));
+  assert.ok(result.text.includes('separate block'));
+});
+
 test('readPage extracts headings and text across light DOM, nested open Shadow DOM, slots, and nested iframes', async t => {
   const server = await httpServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');

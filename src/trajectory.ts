@@ -148,6 +148,19 @@ export function matchSemanticElement(
   return undefined;
 }
 
+function findRecordedOption(options: ElementInfo['options'], wanted: { label: string; value: string }) {
+  if (!options) return undefined;
+  const enabled = options.filter(o => !o.disabled);
+  const exact = enabled.filter(o => o.label === wanted.label && o.value === wanted.value);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return exact[0];
+  const byValue = enabled.filter(o => o.value === wanted.value);
+  if (byValue.length === 1) return byValue[0];
+  const byLabel = enabled.filter(o => o.label === wanted.label);
+  if (byLabel.length === 1) return byLabel[0];
+  return undefined;
+}
+
 function buildReplayAction(
   step: TrajectoryStep,
   target: ElementInfo | undefined,
@@ -178,14 +191,14 @@ function buildReplayAction(
     if (step.options?.length) {
       const indices: number[] = [];
       for (const wanted of step.options) {
-        const m = target.options.find(o => !o.disabled && (o.label === wanted.label || o.value === wanted.value));
+        const m = findRecordedOption(target.options, wanted);
         if (!m) return undefined;
         indices.push(m.index);
       }
       return { action: { kind: step.kind, target, optionIndices: indices }, values: {} };
     }
     if (!step.option) return undefined;
-    const match = target.options.find(o => !o.disabled && (o.label === step.option!.label || o.value === step.option!.value));
+    const match = findRecordedOption(target.options, step.option!);
     if (!match) return undefined;
     return {
       action: { kind: step.kind, target, option: { index: match.index, label: match.label, value: match.value } },

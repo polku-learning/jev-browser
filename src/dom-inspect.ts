@@ -141,8 +141,7 @@ function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TA
     visited.add(node);
     if (node.nodeType === Node.TEXT_NODE) {
       if (!parentVisible) return;
-      const text = normalizeText(node.textContent);
-      if (text) parts.push(text);
+      if (node.textContent) parts.push(node.textContent);
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -154,7 +153,7 @@ function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TA
     for (const child of composedChildren(el)) walk(child, selfVisible);
   };
   walk(root);
-  return normalizeText(parts.join(' '));
+  return normalizeText(parts.join(''));
 }
 
 export function readFrameContent(): FrameContentResult {
@@ -168,8 +167,7 @@ export function readFrameContent(): FrameContentResult {
       visited.add(node);
       if (node.nodeType === Node.TEXT_NODE) {
         if (!parentVisible) return;
-        const text = normalizeText(node.textContent);
-        if (text) parts.push(text);
+        if (node.textContent) parts.push(node.textContent);
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -194,7 +192,7 @@ export function readFrameContent(): FrameContentResult {
   }
 
   const text = parts
-    .join(' ')
+    .join('')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
