@@ -227,22 +227,26 @@ async function inspectSelectedCanvas(page: Page, options: CanvasInspectOptions, 
     return { url: publicURL(page.url()), found: false, canvasCount: first.canvasCount, telemetry: first.telemetry };
   }
 
-  const perf = await measureMotion(motionWindowMs, first.pixels);
+  // A canvas resize clears pixels and changes the comparison's baseline resolution.
+  const baselineSize = { width: first.canvas.width, height: first.canvas.height };
+  const perf = await measureMotion(motionWindowMs, first.pixels, baselineSize);
   const second = await sampleCanvas();
+  const baselineAvailable = perf.available && second.found && second.canvas.width === baselineSize.width && second.canvas.height === baselineSize.height;
   const changedPixelRatio = perf.changedPixelRatio;
 
   // Optional CPU-bound vs GPU-fill-bound bottleneck test via temporary 0.5x canvas resolution scaling
   let bottleneck: CanvasInspectResult['bottleneck'];
   if (options.checkBottleneck) {
-    bottleneck = { verdict: 'inconclusive', baselineFps: perf.fps, halfResFps: perf.fps, speedupRatio: 1 };
-    const trial = perf.available && second.found ? await page.evaluate(target => {
-      if (!target?.isConnected || target.width < 64 || target.height < 64) return null;
+    const baselineFps = baselineAvailable ? perf.fps : 0;
+    bottleneck = { verdict: 'inconclusive', baselineFps, halfResFps: baselineFps, speedupRatio: 1 };
+    const trial = baselineAvailable ? await page.evaluate(({ target, baselineSize }) => {
+      if (!target?.isConnected || target.width !== baselineSize.width || target.height !== baselineSize.height || target.width < 64 || target.height < 64) return null;
       const original = { width: target.width, height: target.height };
       const half = { width: Math.max(32, Math.floor(original.width / 2)), height: Math.max(32, Math.floor(original.height / 2)) };
       target.width = half.width;
       target.height = half.height;
       return { original, half };
-    }, target) : null;
+    }, { target, baselineSize }) : null;
     if (trial) {
       let restored = false;
       let halfPerf;
@@ -275,6 +279,9 @@ async function inspectSelectedCanvas(page: Page, options: CanvasInspectOptions, 
   if (options.orbitSweep && second.found) {
     orbitSweep = [];
     let prevPixels = second.pixels;
+    // A rect observed before mouse movement is not authority to press a replacement or overlay.
+    const ownsPoint = (x: number, y: number) => page.evaluate(({ target, x, y }) =>
+      Boolean(target?.isConnected && document.elementFromPoint(x, y) === target), { target, x, y });
     for (const angle of ['right', 'up', 'left'] as const) {
       const rect = await page.evaluate(target => {
         if (!target?.isConnected) return null;
@@ -288,9 +295,22 @@ async function inspectSelectedCanvas(page: Page, options: CanvasInspectOptions, 
       const dy = Math.min(100, rect.height * 0.25);
       const [mx, my] = angle === 'up' ? [0, -dy] : [angle === 'right' ? dx : -dx, 0];
       await page.mouse.move(cx, cy);
-      await page.mouse.down();
-      await page.mouse.move(cx + mx, cy + my, { steps: 6 });
-      await page.mouse.up();
+      if (!await ownsPoint(cx, cy)) break;
+      let stayedOnTarget = true;
+      try {
+        await page.mouse.down();
+        for (let step = 1; step <= 6; step++) {
+          const x = cx + mx * step / 6;
+          const y = cy + my * step / 6;
+          if (!await ownsPoint(x, y)) { stayedOnTarget = false; break; }
+          await page.mouse.move(x, y);
+        }
+        stayedOnTarget = stayedOnTarget && await ownsPoint(cx + mx, cy + my);
+      } finally {
+        // Release only after this sweep attempted a press, including interrupted drags.
+        await page.mouse.up();
+      }
+      if (!stayedOnTarget) break;
       await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       const snap = await sampleCanvas();
       let delta = 0;
@@ -317,7 +337,7 @@ async function inspectSelectedCanvas(page: Page, options: CanvasInspectOptions, 
     canvasCount: second.canvasCount,
     canvas: second.found ? second.canvas : first.canvas,
     visual: second.found ? second.visual : first.visual,
-    ...(perf.available && second.found ? { motion: {
+    ...(baselineAvailable ? { motion: {
       animated: changedPixelRatio > 0.005,
       changedPixelRatio,
       fps: perf.fps,

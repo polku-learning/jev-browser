@@ -93,13 +93,15 @@ test('canvas restoration keeps the original target after DOM reorder triggered b
   assert.deepEqual(await pairFacts(page),{large:[400,200],small:[80,80],smallPixel:[255,0,0,255]});
 });
 
-test('resolution trial restores the target size at intervention rather than stale first observation, and does not overwrite an app resize (#261)', async t => {
+test('resolution trial rejects a stale baseline and does not overwrite an app resize (#261)', async t => {
   const page=await fixture(t,pair);
   const changed=afterFirstProbe(page,()=>{
     const a=document.getElementById('large');a.width=500;a.height=250;
   });
-  await inspectCanvas(page,{selector:'#large',motionWindowMs:120,checkBottleneck:true});
+  const staleBaseline=await inspectCanvas(page,{selector:'#large',motionWindowMs:120,checkBottleneck:true});
   assert.equal(changed(),true);
+  assert.equal(staleBaseline.motion,undefined);
+  assert.equal(staleBaseline.bottleneck.verdict,'inconclusive');
   assert.deepEqual((await pairFacts(page)).large,[500,250]);
 
   await page.evaluate(()=>{
@@ -133,4 +135,82 @@ globalThis.observeTiny=()=>({dims:[c.width,c.height],pixel:[...ctx.getImageData(
   const result=await inspectCanvas(page,{selector:'#tiny',motionWindowMs:120,checkBottleneck:true});
   assert.equal(result.bottleneck.verdict,'inconclusive');
   assert.deepEqual(await page.evaluate(()=>globalThis.observeTiny()),{dims:[48,48],pixel:[255,0,0,255],sourceContextCalls:0,sourceDimensionWrites:0});
+});
+
+test('responsive resolution change during baseline is not animation or a comparable bottleneck trial (#261)', async t => {
+  const page = await fixture(t,pair);
+  await page.evaluate(()=>{
+    const canvas=document.getElementById('large');
+    globalThis.observedSizes=[];
+    const raf=requestAnimationFrame.bind(window);
+    window.requestAnimationFrame=callback=>raf(time=>{
+      if(globalThis.observedSizes.length===1){canvas.width=500;canvas.height=250;}
+      globalThis.observedSizes.push([canvas.width,canvas.height]);
+      callback(time);
+    });
+  });
+  const result=await inspectCanvas(page,{selector:'#large',motionWindowMs:120,checkBottleneck:true});
+  assert.deepEqual((await pairFacts(page)).large,[500,250]);
+  assert.deepEqual(await page.evaluate(()=>globalThis.observedSizes.slice(0,2)),[[400,200],[500,250]]);
+  assert.equal(result.motion,undefined);
+  assert.equal(result.bottleneck.verdict,'inconclusive');
+});
+
+test('orbit sweep does not press a replacement after moving to the original target (#261)', async t => {
+  const page=await fixture(t,pair);
+  const move=page.mouse.move.bind(page.mouse);
+  let replaced=false;
+  page.mouse.move=async(...args)=>{
+    await move(...args);
+    if(replaced)return;
+    replaced=true;
+    await page.evaluate(()=>{
+      const old=document.getElementById('large'),next=document.createElement('canvas');
+      next.id=old.id;next.width=old.width;next.height=old.height;next.style.cssText=old.style.cssText;
+      next.addEventListener('pointerdown',()=>{next.dataset.pressed='yes'});
+      old.replaceWith(next);
+    });
+  };
+  const result=await inspectCanvas(page,{selector:'#large',motionWindowMs:120,orbitSweep:true});
+  assert.equal(replaced,true);
+  assert.equal(await page.locator('#large').getAttribute('data-pressed'),null);
+  assert.deepEqual(result.orbitSweep,[]);
+});
+
+test('a newer size after baseline completion is preserved without an incomparable trial (#261)', async t => {
+  const page=await fixture(t,pair);
+  const evaluate=page.evaluate.bind(page);
+  let probes=0;
+  page.evaluate=async(...args)=>{
+    const value=await evaluate(...args);
+    if(value?.found===true && value?.canvas && ++probes===2) {
+      await evaluate(()=>{const canvas=document.getElementById('large');canvas.width=500;canvas.height=250;});
+    }
+    return value;
+  };
+  const result=await inspectCanvas(page,{selector:'#large',motionWindowMs:120,checkBottleneck:true});
+  assert.equal(probes,2);
+  assert.deepEqual((await pairFacts(page)).large,[500,250]);
+  assert.equal(result.bottleneck.verdict,'inconclusive');
+});
+
+test('orbit sweep releases its press and stops if the canvas is replaced on pointerdown (#261)', async t => {
+  const page=await fixture(t,pair);
+  await page.evaluate(()=>{
+    const old=document.getElementById('large');
+    old.addEventListener('pointerdown',()=>{
+      const next=document.createElement('canvas');next.id=old.id;next.width=old.width;next.height=old.height;next.style.cssText=old.style.cssText;
+      old.replaceWith(next);
+      next.dataset.replacement='yes';
+    },{once:true});
+  });
+  const move=page.mouse.move.bind(page.mouse),up=page.mouse.up.bind(page.mouse);
+  let moves=0,releases=0;
+  page.mouse.move=async(...args)=>{moves++;await move(...args)};
+  page.mouse.up=async(...args)=>{releases++;await up(...args)};
+  const result=await inspectCanvas(page,{selector:'#large',motionWindowMs:120,orbitSweep:true});
+  assert.equal(await page.locator('#large').getAttribute('data-replacement'),'yes');
+  assert.equal(moves,1);
+  assert.equal(releases,1);
+  assert.deepEqual(result.orbitSweep,[]);
 });
