@@ -15,7 +15,7 @@ let bundle: string | undefined;
 const runtimeCache = new WeakMap<Frame, CachedRuntime>();
 
 const STALE_RUNTIME_ERROR_RE =
-  /Execution context was destroyed|Execution context is not available|Cannot find context with specified id|Unable to adopt element handle from a different document|JSHandle is disposed|Handle is disposed|belongs to different (?:frame|execution context)|Object with guid .* was not bound/i;
+  /Execution context was destroyed|Execution context is not available|Cannot find context with specified id|Failed to find execution context with id|Unable to adopt element handle from a different document|JSHandle is disposed|Handle is disposed|belongs to different (?:frame|execution context)|Object with guid .* was not bound/i;
 
 /**
  * A page function built from source text, with the arguments of the Function constructor (params..., body)
