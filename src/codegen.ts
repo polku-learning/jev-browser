@@ -12,21 +12,32 @@ export interface PlaywrightCodegenOptions {
 
 const quote = (s: string) => JSON.stringify(s);
 
-function locatorExpression(spec: SemanticLocatorSpec): string {
+function locatorExpression(spec: SemanticLocatorSpec, formHelperName: string): string {
   const framePrefix = spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
-  const scopePrefix = spec.formName
-    ? `${framePrefix}.locator('form', { hasText: ${quote(redactString(spec.formName))} })`
-    : framePrefix;
+  let control = `${framePrefix}.locator(${quote(spec.tag)})`;
   if (spec.role && spec.name) {
-    return `${scopePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
+    control = `${framePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
+  } else if (spec.fieldName) {
+    control = `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(redactString(spec.fieldName))}]`)})`;
+  } else if (spec.name) {
+    control = `${framePrefix}.getByLabel(${quote(redactString(spec.name))}, { exact: true })`;
   }
-  if (spec.fieldName) {
-    return `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(redactString(spec.fieldName))}]`)})`;
-  }
-  if (spec.name) {
-    return `${framePrefix}.getByLabel(${quote(redactString(spec.name))}, { exact: true })`;
-  }
-  return `${framePrefix}.locator(${quote(spec.tag)})`;
+  return spec.formName
+    ? `${control}.and(await ${formHelperName}(${framePrefix}, ${quote(redactString(spec.formName))}))`
+    : control;
+}
+
+function renderFormScopeHelper(helperName: string, typed: boolean): string[] {
+  return [
+    `async function ${helperName}(root${typed ? ': Page | Frame' : ''}, name${typed ? ': string' : ''}) {`,
+    '  const names = { name, exact: true };',
+    "  const form = root.getByRole('form', names).or(root.getByRole('search', names)).and(root.locator('form'));",
+    '  const escapedId = await form.evaluate(element => CSS.escape(element.id));',
+    "  const descendants = form.locator(':scope :not([form])');",
+    '  return escapedId ? descendants.or(root.locator(`[form=${escapedId}]`)) : descendants;',
+    '}',
+    '',
+  ];
 }
 
 function decodePointerSegments(pointer: string): string[] {
@@ -67,7 +78,7 @@ function renderPointerHelper(helperName: string): string[] {
   ];
 }
 
-function stepToLine(step: TrajectoryStep, valuesVar: string, helperName: string): string {
+function stepToLine(step: TrajectoryStep, valuesVar: string, helperName: string, formHelperName: string): string {
   if (step.locator?.context && !step.locator.formName && !step.locator.fieldName) {
     return `// Ambiguous locator skipped: ${step.kind} ${step.locator.role} "${redactString(step.locator.name)}" is only disambiguated by recorded context "${redactString(step.locator.context)}"`;
   }
@@ -76,7 +87,7 @@ function stepToLine(step: TrajectoryStep, valuesVar: string, helperName: string)
     return `await page.mouse.wheel(0, ${dy});`;
   }
   if (!step.locator) return `// Skipped ${step.kind} step without locator`;
-  const loc = locatorExpression(step.locator);
+  const loc = locatorExpression(step.locator, formHelperName);
   switch (step.kind) {
     case 'click': return `await ${loc}.click();`;
     case 'hover': return `await ${loc}.hover();`;
@@ -106,10 +117,12 @@ export function exportPlaywrightCode(record: TrajectoryRecord, options: Playwrig
   const format = options.format ?? 'test';
   const valuesVar = options.valuesVar ?? 'values';
   const helperName = valuesVar === 'readValue' ? 'readInputValue' : 'readValue';
-  const lines = record.steps.map(step => stepToLine(step, valuesVar, helperName));
+  const formHelperName = valuesVar === 'namedFormControls' ? 'formControlScope' : 'namedFormControls';
+  const usesFormScope = record.steps.some(step => step.locator?.formName && step.kind !== 'scroll' && step.kind !== 'dialog');
+  const lines = record.steps.map(step => stepToLine(step, valuesVar, helperName, formHelperName));
 
   if (format === 'steps') {
-    return lines.join('\n') + (lines.length ? '\n' : '');
+    return [...(usesFormScope ? renderFormScopeHelper(formHelperName, false) : []), ...lines].join('\n') + (lines.length ? '\n' : '');
   }
 
   const testName = redactString(options.testName ?? record.instruction);
@@ -119,9 +132,10 @@ export function exportPlaywrightCode(record: TrajectoryRecord, options: Playwrig
   const usesPage = lines.some(line => !line.startsWith('//'));
   const body = lines.map(l => `  ${l}`).join('\n');
   const header = [
-    `import { test } from '${['@playwright', 'test'].join('/')}';`,
+    `import { test${usesFormScope ? ', type Page, type Frame' : ''} } from '${['@playwright', 'test'].join('/')}';`,
     '',
     ...(usesPointerValues ? renderPointerHelper(helperName) : []),
+    ...(usesFormScope ? renderFormScopeHelper(formHelperName, true) : []),
     `// Ejected from jev-browser trajectory (${record.key.slice(0, 12)})`,
     `// Start route: ${redactString(record.startRoute)}`,
     `test(${quote(testName)}, async (${usesPage ? '{ page }' : ''}) => {`,

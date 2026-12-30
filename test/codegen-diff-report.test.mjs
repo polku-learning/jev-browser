@@ -211,6 +211,109 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
   execFileSync(process.execPath, [helperScript], { encoding: 'utf8' });
 });
 
+test('exported locators use the recorded accessible form for same-name controls', async t => {
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await page.close(); });
+  page.setDefaultTimeout(700);
+  const generatedFiles = [];
+  const executeSteps = async (locator, kind) => {
+    const record = {
+      version: 1, key: 'form-scope', instruction: 'Edit second details', startRoute: 'about:blank',
+      recordedAt: '2026-12-01T00:00:00Z',
+      steps: [{ route: 'about:blank', kind, locator, ...(kind === 'fill' ? { valueKey: 'draft' } : {}) }],
+    };
+    generatedFiles.push([String(generatedFiles.length), exportPlaywrightCode(record)]);
+    const code = exportPlaywrightCode(record, { format: 'steps' });
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    await new AsyncFunction('page', 'values', code)(page, { draft: 'edited' });
+  };
+
+  const cases = [
+    { key: 'role', controls: i => `<button type="button" id="target-${i}" onclick="this.dataset.clicked='yes'">Save</button>`, kind: 'click', expected: 'yes' },
+    { key: 'field', controls: i => `<input type="password" name="draft" id="target-${i}" value="original">`, kind: 'fill', expected: 'edited' },
+    { key: 'label', controls: i => `<label for="target-${i}">Draft</label><input type="password" id="target-${i}" value="original">`, kind: 'fill', expected: 'edited' },
+    { key: 'tag', controls: i => `<input type="password" id="target-${i}" value="original">`, kind: 'fill', expected: 'edited' },
+  ];
+  for (const row of cases) {
+    await t.test(row.key, async () => {
+      await page.setContent(`
+        <h2 id="second-heading">Second details</h2>
+        <form aria-label="First details">${row.controls(1)}</form>
+        <form aria-labelledby="second-heading">${row.controls(2)}</form>
+      `);
+      const snapshot = await core.snapshot();
+      const target = snapshot.elements.find(element => element.formName === 'Second details');
+      assert.ok(target, 'the actual recorded owner must be the second accessible form');
+      const locator = { frame: target.frame, role: target.role, name: target.name, tag: target.tag,
+        ...(target.fieldName ? { fieldName: target.fieldName } : {}), formName: target.formName };
+      await executeSteps(locator, row.kind);
+      if (row.kind === 'click') {
+        assert.equal(await page.locator('#target-1').getAttribute('data-clicked'), null);
+        assert.equal(await page.locator('#target-2').getAttribute('data-clicked'), row.expected);
+      } else {
+        assert.equal(await page.locator('#target-1').inputValue(), 'original');
+        assert.equal(await page.locator('#target-2').inputValue(), row.expected);
+      }
+    });
+  }
+
+  await t.test('visible text decoy is not the accessible form owner', async () => {
+    await page.setContent(`
+      <form aria-label="First details"><p>Second details</p><button type="button" id="decoy" onclick="this.dataset.clicked='yes'">Save</button></form>
+      <form aria-label="Second details"><button type="button" id="correct" onclick="this.dataset.clicked='yes'">Save</button></form>
+    `);
+    const snapshot = await core.snapshot();
+    const target = snapshot.elements.find(element => element.formName === 'Second details');
+    assert.ok(target);
+    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
+    assert.equal(await page.locator('#decoy').getAttribute('data-clicked'), null);
+    assert.equal(await page.locator('#correct').getAttribute('data-clicked'), 'yes');
+  });
+
+  await t.test('a named search form remains a native form owner', async () => {
+    await page.setContent(`
+      <form role="search" aria-label="First search"><button type="button" id="search-1" onclick="this.dataset.clicked='yes'">Go</button></form>
+      <form role="search" aria-label="Second search"><button type="button" id="search-2" onclick="this.dataset.clicked='yes'">Go</button></form>
+    `);
+    const snapshot = await core.snapshot();
+    const target = snapshot.elements.find(element => element.formName === 'Second search');
+    assert.ok(target);
+    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
+    assert.equal(await page.locator('#search-1').getAttribute('data-clicked'), null);
+    assert.equal(await page.locator('#search-2').getAttribute('data-clicked'), 'yes');
+  });
+
+  await t.test('native association outside the form excludes a differently owned descendant', async () => {
+    await page.setContent(`
+      <form id="first" aria-label="First details"></form>
+      <form id="second:details" aria-label="Second details">
+        <button type="button" form="first" id="wrong-descendant" onclick="this.dataset.clicked='yes'">Save</button>
+      </form>
+      <button type="button" form="second:details" id="owned-outside" onclick="this.dataset.clicked='yes'">Save</button>
+    `);
+    const snapshot = await core.snapshot();
+    const target = snapshot.elements.find(element => element.formName === 'Second details');
+    assert.ok(target);
+    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
+    assert.equal(await page.locator('#wrong-descendant').getAttribute('data-clicked'), null);
+    assert.equal(await page.locator('#owned-outside').getAttribute('data-clicked'), 'yes');
+  });
+
+  await t.test('duplicate exact accessible form is not silently resolved', async () => {
+    await page.setContent(`
+      <form aria-label="Second details"><button type="button" onclick="this.dataset.clicked='yes'">Save</button></form>
+      <form aria-label="Second details"><button type="button" onclick="this.dataset.clicked='yes'">Save</button></form>
+    `);
+    await assert.rejects(
+      executeSteps({ frame: 0, role: 'button', name: 'Save', tag: 'button', formName: 'Second details' }, 'click'),
+      /strict mode violation/,
+    );
+    assert.equal(await page.locator('[data-clicked]').count(), 0);
+  });
+  verifyGeneratedPlaywrightFiles(t, generatedFiles);
+});
+
 test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and compiles strictly', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-export-sqlite-'));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
