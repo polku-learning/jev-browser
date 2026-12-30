@@ -272,3 +272,179 @@ test('design_audit alpha-composites foreground and ancestor background colors be
   assert.ok(!lowContrast.has('#white-on-tint'), 'white on rgba(255,255,255,0.2) over black (~12.63:1) must pass');
   assert.ok(!lowContrast.has('#gradient-bg'), 'unresolvable gradient background must not falsely fail');
 });
+
+test('design_audit attributes clipping to actual text fragments rather than unrelated decoration (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>
+      body { margin: 0; background: white; color: #111; font: 16px/20px sans-serif; }
+      .clip { width: 140px; height: 25px; overflow: hidden; }
+      .running { display: block; }
+    </style>
+    <div id="direct" class="clip">These words are intentionally long enough to wrap into two lines.</div>
+    <div id="decoration" class="clip">
+      <span class="running">Short caption</span><div aria-hidden="true" style="height:80px;background:#ddd"></div>
+    </div>
+    <div id="contents" class="clip"><span style="display:contents"><span class="running">Long rendered nested text must wrap onto a lower line which is clipped.</span></span></div>
+    <div id="fits" class="clip"><span class="running">Short caption</span></div>
+    <div id="scaled" class="clip" style="border:4px solid #ddd;transform:scale(.5);transform-origin:top left">Long scaled text also wraps well beyond its clipped content box.</div>
+  `);
+  const boxes = await page.evaluate(() => Object.fromEntries(['direct','decoration','contents','fits','scaled'].map(id => {
+    const owner = document.getElementById(id);
+    const text = owner.querySelector('.running') ?? owner;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    return [id, {
+      boxBottom: owner.getBoundingClientRect().bottom,
+      textBottom: range.getBoundingClientRect().bottom,
+      scroll: owner.scrollHeight,
+      client: owner.clientHeight,
+    }];
+  })));
+  assert.ok(boxes.direct.textBottom > boxes.direct.boxBottom);
+  assert.ok(boxes.decoration.scroll > boxes.decoration.client);
+  assert.ok(boxes.decoration.textBottom <= boxes.decoration.boxBottom);
+  assert.ok(boxes.contents.textBottom > boxes.contents.boxBottom);
+  assert.ok(boxes.fits.textBottom <= boxes.fits.boxBottom);
+  assert.ok(boxes.scaled.textBottom > boxes.scaled.boxBottom);
+  const result = await runDesignAudit(page);
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector), ['#direct','#contents','#scaled']);
+});
+
+test('design_audit compares equivalent rgba and CSS Color 4 sRGB foregrounds and backgrounds (#289)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{background:white; color:black; font:16px sans-serif}</style>
+    <p id="rgb" style="color:rgba(0,0,0,.4)">Equivalent solid foreground</p>
+    <p id="srgb" style="color:color(srgb 0 0 0 / .4)">Equivalent solid foreground</p>
+    <p id="rgb-bg" style="background:rgba(0,0,0,.4); color:white">Equivalent solid background</p>
+    <p id="srgb-bg" style="background:color(srgb 0 0 0 / .4); color:white">Equivalent solid background</p>
+    <p id="control" style="color:rgb(0,0,0)">Opaque black control</p>
+    <p id="gradient" style="background:linear-gradient(white,black);color:rgba(0,0,0,.4)">Unknown gradient contrast</p>
+  `);
+  const result = await runDesignAudit(page);
+  const issues = result.runs[0].issues.filter(i => i.kind === 'low_contrast');
+  assert.deepEqual(issues.map(i => i.selector), ['#rgb','#srgb','#rgb-bg','#srgb-bg']);
+  for (const issue of issues) assert.match(issue.message, /2\.85:1/);
+});
+
+test('design_audit observes composed text and the real clipping edge even without scroll overflow (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;color:#111;background:white;font:16px/20px sans-serif}.clip{width:140px;height:25px;overflow:hidden}</style>
+    <div id="shadow-host" class="clip"></div>
+    <div id="slot-host" class="clip">
+      <span slot="active" id="slotted" style="display:block">This slotted label is too long to fit the clipping owner and wraps.</span>
+      <span slot="unused" id="unassigned" style="font-size:8px;color:#aaa">Unassigned</span>
+    </div>
+    <p>Visible inline <span id="contents-text" style="display:contents;background:black;color:#aaa;font-size:8px">次</span> text</p>
+    <div id="negative-left" class="clip" style="white-space:nowrap;width:160px"><span id="negtext" style="position:relative;left:-30px">Ordinary label</span></div>
+    <div id="float-parent" class="clip"><span id="floater" style="position:fixed;left:260px;top:180px">Visible fixed callout</span></div>
+    <div id="scroll" style="width:140px;height:25px;overflow:auto"><span id="scroll-text" style="display:block;margin-top:65px;font-size:8px;color:#aaa">Reachable scrolling label</span></div>
+    <div id="outer-clip" style="width:140px;height:8px;overflow:hidden"><div id="inner-clip" style="width:60px;height:20px;overflow:hidden;white-space:nowrap">Nested horizontal overflow</div></div>
+    <div id="clamp-parent" style="width:140px;height:20px;overflow:hidden"><div id="intentional-clamp" style="width:140px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical">An intentional one-line clamp clips the later lines of this long text without creating a second warning.</div></div>
+  `);
+  const facts = await page.evaluate(() => {
+    const shadowHost = document.getElementById('shadow-host');
+    const root = shadowHost.attachShadow({ mode: 'open' });
+    root.innerHTML = '<span style="display:block">Ordinary long shadow contents text which must wrap into multiple lines.</span>';
+    document.getElementById('slot-host').attachShadow({ mode: 'open' }).innerHTML = '<slot name="active"></slot>';
+    const measure = (owner, text) => {
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const box = owner.getBoundingClientRect(), r = range.getBoundingClientRect();
+      return {
+        ownerBottom: box.bottom, ownerLeft: box.left, textBottom: r.bottom, textLeft: r.left,
+        textHeight: r.height, boxHeight: box.height, textWidth: r.width,
+        scrollHeight: owner.scrollHeight, clientHeight: owner.clientHeight,
+        scrollWidth: owner.scrollWidth, clientWidth: owner.clientWidth,
+      };
+    };
+    const contents = document.getElementById('contents-text');
+    const negative = document.getElementById('negative-left');
+    const floater = document.getElementById('floater');
+    const floated = floater.getBoundingClientRect();
+    return {
+      shadow: measure(shadowHost, root.querySelector('span')),
+      slot: measure(document.getElementById('slot-host'), document.getElementById('slotted')),
+      unassigned: measure(document.getElementById('slot-host'), document.getElementById('unassigned')),
+      contents: measure(contents, contents),
+      negative: measure(negative, document.getElementById('negtext')),
+      visibleFloater: document.elementFromPoint(floated.left + floated.width / 2, floated.top + floated.height / 2) === floater,
+      inner: measure(document.getElementById('inner-clip'), document.getElementById('inner-clip')),
+      outer: measure(document.getElementById('outer-clip'), document.getElementById('inner-clip')),
+    };
+  });
+  assert.ok(facts.shadow.textBottom > facts.shadow.ownerBottom);
+  assert.ok(facts.slot.textBottom > facts.slot.ownerBottom);
+  assert.equal(facts.unassigned.textWidth, 0);
+  assert.equal(facts.contents.boxHeight, 0);
+  assert.ok(facts.contents.textWidth > 0 && facts.contents.textHeight > 0);
+  assert.ok(facts.negative.textLeft < facts.negative.ownerLeft - 3);
+  assert.equal(facts.negative.scrollWidth, facts.negative.clientWidth);
+  assert.equal(facts.visibleFloater, true);
+  assert.ok(facts.inner.scrollWidth > facts.inner.clientWidth);
+  assert.ok(facts.outer.textBottom > facts.outer.ownerBottom + 3);
+  const result = await runDesignAudit(page);
+  const warnings = result.runs[0].issues;
+  assert.deepEqual({
+    clipped: warnings.filter(i => i.kind === 'text_clipped').map(i => [i.selector, i.message.includes('horizontally') ? 'x' : 'y']),
+    tiny: warnings.filter(i => i.kind === 'tiny_font').map(i => i.selector),
+    contrast: warnings.filter(i => i.kind === 'low_contrast').map(i => i.selector),
+  }, {
+    clipped: [['#shadow-host','y'],['#slot-host','y'],['#negative-left','x'],['#outer-clip','y'],['#inner-clip','x']],
+    tiny: ['#contents-text','#scroll-text'],
+    contrast: ['#contents-text','#scroll-text'],
+  });
+});
+
+test('design_audit uses the actual overflow clip margin and origin, not the scrollport (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 700 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;background:white;color:#111;font:16px/20px sans-serif}
+    .case{width:140px;height:20px;margin-bottom:75px;overflow:clip}</style>
+    <div id="allowed-margin" class="case" style="overflow-clip-margin:20px"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="beyond-margin" class="case" style="overflow-clip-margin:20px"><span>First line<br>Second line<br><span class="last">Third line</span></span></div>
+    <div id="hidden-margin" class="case" style="overflow:hidden;overflow-clip-margin:20px"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="border-origin" class="case" style="border-bottom:20px solid #ddd;overflow-clip-margin:border-box"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="content-origin" class="case" style="padding-bottom:20px;overflow-clip-margin:content-box"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="allowed-left" class="case" style="overflow:clip;overflow-clip-margin:20px;margin-left:60px;white-space:nowrap"><span class="last" style="position:relative;left:-12px">Outside client edge</span></div>
+  `);
+  const facts = await page.evaluate(() => Object.fromEntries(['allowed-margin','beyond-margin','hidden-margin','border-origin','content-origin','allowed-left'].map(id => {
+    const owner = document.getElementById(id), line = owner.querySelector('.last');
+    const box = owner.getBoundingClientRect(), text = line.getBoundingClientRect();
+    const hit = document.elementFromPoint(id === 'allowed-left' ? text.left + 2 : text.left + text.width / 2, text.top + text.height / 2);
+    const st = getComputedStyle(owner);
+    return [id, {
+      margin: st.getPropertyValue('overflow-clip-margin'),
+      textBottom: text.bottom, clientBottom: box.top + owner.clientTop + owner.clientHeight,
+      textLeft: text.left, clientLeft: box.left + owner.clientLeft,
+      hit: hit === line || line.contains(hit),
+    }];
+  })));
+  assert.ok(facts['allowed-margin'].textBottom > facts['allowed-margin'].clientBottom + 3);
+  assert.ok(facts['beyond-margin'].textBottom > facts['beyond-margin'].clientBottom + 20);
+  assert.equal(facts['beyond-margin'].hit, false);
+  assert.equal(facts['hidden-margin'].hit, false);
+  // Older engines may not implement all computed values. The actual visible line is the oracle.
+  assert.equal(facts['allowed-margin'].hit, facts['allowed-margin'].margin.includes('20px'));
+  assert.equal(facts['border-origin'].hit, facts['border-origin'].margin.includes('border-box'));
+  assert.equal(facts['content-origin'].hit, !facts['content-origin'].margin.includes('content-box'));
+  assert.ok(facts['allowed-left'].textLeft < facts['allowed-left'].clientLeft - 3);
+  assert.equal(facts['allowed-left'].hit, facts['allowed-left'].margin.includes('20px'));
+  const result = await runDesignAudit(page);
+  const expected = Object.entries(facts).filter(([, fact]) => !fact.hit).map(([id]) => '#' + id);
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector), expected);
+});

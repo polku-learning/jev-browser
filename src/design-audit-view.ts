@@ -1,0 +1,411 @@
+export interface DesignIssue {
+  kind: 'horizontal_overflow' | 'text_clipped' | 'element_overlap' | 'low_contrast' | 'small_touch_target' | 'broken_image' | 'tiny_font' | 'sticky_occlusion' | 'reduced_motion_ignored';
+  severity: 'error' | 'warning';
+  selector: string;
+  component?: string;
+  message: string;
+  styles?: Record<string, string>;
+}
+
+export interface DesignAuditSnapshot {
+  viewport: { width: number; height: number };
+  colorScheme: string;
+  passed: boolean;
+  score: number;
+  summary: {
+    errors: number;
+    warnings: number;
+    horizontalOverflowPx: number;
+    byKind: Record<string, number>;
+    scannedElements: number;
+    totalIssues: number;
+    issuesTruncated: boolean;
+  };
+  issues: DesignIssue[];
+}
+
+export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: number }): DesignAuditSnapshot {
+  const byKind: Record<string, number> = {};
+  let errors = 0;
+  let warnings = 0;
+  let totalIssues = 0;
+  const errorSamples: DesignIssue[] = [];
+  const warningSamples: DesignIssue[] = [];
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const isMobile = vw <= 480;
+
+  const shortSelector = (el: Element): string => {
+    if (el.id) return `#${el.id}`;
+    const tag = el.tagName.toLowerCase();
+    const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.') : '';
+    return cls ? `${tag}.${cls}` : tag;
+  };
+
+  const reactComponentName = (el: Element): string | undefined => {
+    const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+    if (!key) return undefined;
+    let fiber = (el as unknown as Record<string, Record<string, unknown>>)[key];
+    for (let hops = 0; fiber && hops < 12; hops++) {
+      const type = fiber.type as { displayName?: string; name?: string } | string | undefined;
+      if (type && typeof type !== 'string') {
+        const name = type.displayName || type.name;
+        if (name && !name.startsWith('_')) return name;
+      }
+      fiber = fiber.return as Record<string, unknown> | undefined;
+    }
+    return undefined;
+  };
+
+  const parseRgba = (color: string): [number, number, number, number] | null => {
+    const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+%?))?\s*\)$/i);
+    const srgb = color.match(/^color\(srgb\s+([^\s/]+)\s+([^\s/]+)\s+([^\s/]+)(?:\s*\/\s*([^\s/]+))?\s*\)$/i);
+    const m = rgb ?? srgb;
+    if (!m) return null;
+    const scale = rgb ? 1 : 255;
+    const r = Number(m[1]) * scale, g = Number(m[2]) * scale, b = Number(m[3]) * scale;
+    const rawAlpha = m[4];
+    const alpha = rawAlpha === undefined ? 1 : rawAlpha.endsWith('%') ? Number.parseFloat(rawAlpha) / 100 : Number(rawAlpha);
+    // Only in-gamut solid sRGB is comparable by the existing luminance calculation.
+    if (![r, g, b].every(value => Number.isFinite(value) && value >= 0 && value <= 255) || !Number.isFinite(alpha)) return null;
+    return [r, g, b, Math.max(0, Math.min(1, alpha))];
+  };
+
+  const blendOver = (fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] => {
+    const a = Math.max(0, Math.min(1, fg[3]));
+    return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+  };
+
+  const composedParent = (el: Element): Element | null => {
+    const root = el.getRootNode();
+    return el.assignedSlot ?? el.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+  };
+
+  const resolveEffectiveBg = (el: Element): [number, number, number] | null => {
+    const layers: Array<[number, number, number, number]> = [];
+    let cur: Element | null = el;
+    let base: [number, number, number] | null = null;
+    while (cur) {
+      const st = window.getComputedStyle(cur);
+      if (st.display !== 'contents') {
+        if (st.backgroundImage && st.backgroundImage !== 'none') return null;
+        const bg = parseRgba(st.backgroundColor);
+        if (!bg) return null;
+        if (bg[3] > 0) {
+          if (bg[3] >= 0.999) { base = [bg[0], bg[1], bg[2]]; break; }
+          layers.push(bg);
+        }
+      }
+      cur = composedParent(cur);
+    }
+    let acc: [number, number, number] = base ?? (scheme === 'dark' ? [18, 18, 18] : [255, 255, 255]);
+    for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i]!, acc);
+    return acc;
+  };
+
+  const relLuminance = (r: number, g: number, b: number) => {
+    const ch = [r, g, b].map(v => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * ch[0]! + 0.7152 * ch[1]! + 0.0722 * ch[2]!;
+  };
+
+  const contrastRatio = (fg: [number, number, number], bg: [number, number, number]) => {
+    const l1 = relLuminance(fg[0], fg[1], fg[2]);
+    const l2 = relLuminance(bg[0], bg[1], bg[2]);
+    const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'META', 'LINK', 'HEAD', 'TITLE', 'NOSCRIPT', 'BR', 'HR', 'SVG', 'PATH']);
+  const isMeaningfulText = (text: string): boolean => text.length >= 2 ? /\S/.test(text) : /[\p{L}\p{N}]/u.test(text);
+
+  const composedChildren = (el: Element): Node[] => {
+    if (el instanceof HTMLSlotElement) {
+      const assigned = el.assignedNodes({ flatten: true });
+      if (assigned.length > 0) return assigned;
+    }
+    return Array.from((el.shadowRoot ?? el).childNodes);
+  };
+
+  type ClipBox = {
+    el: Element;
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    clipX: boolean;
+    clipY: boolean;
+    warnX: boolean;
+    warnY: boolean;
+  };
+  const clipsText = (overflow: string) => overflow === 'hidden' || overflow === 'clip';
+  const clipBoxOf = (el: Element, st: CSSStyleDeclaration): ClipBox | null => {
+    const x = clipsText(st.overflowX) || st.overflowX === 'auto' || st.overflowX === 'scroll';
+    const y = clipsText(st.overflowY) || st.overflowY === 'auto' || st.overflowY === 'scroll';
+    const clipX = x && el.clientWidth > 0, clipY = y && el.clientHeight > 0;
+    if ((!clipX && !clipY) || st.display === 'contents') return null;
+    const bounds = el.getBoundingClientRect();
+    const scaleX = el instanceof HTMLElement && el.offsetWidth > 0 ? bounds.width / el.offsetWidth : 1;
+    const scaleY = el instanceof HTMLElement && el.offsetHeight > 0 ? bounds.height / el.offsetHeight : 1;
+    let left = bounds.left + el.clientLeft * scaleX, top = bounds.top + el.clientTop * scaleY;
+    let right = left + el.clientWidth * scaleX, bottom = top + el.clientHeight * scaleY;
+    // Dual-axis clip has the overflow clip edge. Mixed clip/visible has different
+    // actual paint behavior across engines; its measurement is tracked in #317.
+    if (st.overflowX === 'clip' && st.overflowY === 'clip') {
+      const parts = st.getPropertyValue('overflow-clip-margin').trim().split(/\s+/);
+      const border = parts.includes('border-box'), content = parts.includes('content-box');
+      const margin = Number.parseFloat(parts.find(part => part.endsWith('px')) ?? '0');
+      const outset = Number.isFinite(margin) && margin >= 0 ? margin : 0;
+      const padding = (value: string) => Number.parseFloat(value) || 0;
+      left = (border ? bounds.left : left + (content ? padding(st.paddingLeft) * scaleX : 0)) - outset * scaleX;
+      right = (border ? bounds.right : right - (content ? padding(st.paddingRight) * scaleX : 0)) + outset * scaleX;
+      top = (border ? bounds.top : top + (content ? padding(st.paddingTop) * scaleY : 0)) - outset * scaleY;
+      bottom = (border ? bounds.bottom : bottom - (content ? padding(st.paddingBottom) * scaleY : 0)) + outset * scaleY;
+    }
+    const clamped = Number.parseInt(st.getPropertyValue('-webkit-line-clamp') || st.getPropertyValue('line-clamp'), 10) > 0;
+    return {
+      el, left, top, right, bottom, clipX, clipY,
+      warnX: clipX && clipsText(st.overflowX) && !clamped,
+      warnY: clipY && clipsText(st.overflowY) && !clamped,
+    };
+  };
+
+  const isComposedAncestor = (ancestor: Element, el: Element) => {
+    for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  };
+
+  // Each rendered text fragment has one composed owner; clips consume its visible
+  // remainder from nearest box outward. Decorative overflow is never text evidence.
+  const observeText = () => {
+    const rendered = new Set<Element>();
+    const clipped = new Map<Element, { x: boolean; y: boolean }>();
+    const stack: Array<{ el: Element; ancestors: readonly ClipBox[] }> = [{ el: document.documentElement, ancestors: [] }];
+    const range = document.createRange();
+    while (stack.length > 0) {
+      const { el, ancestors } = stack.pop()!;
+      if (skipTags.has(el.tagName)) continue;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || Number(st.opacity) === 0) continue;
+
+      // Out-of-flow elements escape clipping boxes between them and their containing block.
+      const positioned = st.display !== 'contents' && (st.position === 'absolute' || st.position === 'fixed');
+      const containingBlock = positioned && el instanceof HTMLElement ? el.offsetParent : null;
+      const inherited = positioned
+        ? ancestors.filter(clip => containingBlock !== null && isComposedAncestor(clip.el, containingBlock))
+        : ancestors;
+      const box = clipBoxOf(el, st);
+      const clips = box ? [box, ...inherited] : inherited;
+      const children = composedChildren(el);
+      for (const child of children) {
+        if (child.nodeType === Node.ELEMENT_NODE) stack.push({ el: child as Element, ancestors: clips });
+      }
+      if (st.visibility !== 'visible') continue;
+      const texts = children.filter(child => child.nodeType === Node.TEXT_NODE && (child.textContent ?? '').trim() !== '');
+      if (!isMeaningfulText(texts.map(child => child.textContent ?? '').join(' ').trim())) continue;
+      for (const child of texts) {
+        range.selectNodeContents(child);
+        for (const rect of Array.from(range.getClientRects())) {
+          if (rect.width < 1 || rect.height < 1) continue;
+          rendered.add(el);
+          let { left, right, top, bottom } = rect;
+          for (const clip of clips) {
+            const x = clip.warnX && (left < clip.left - 3 || right > clip.right + 3);
+            const y = clip.warnY && (top < clip.top - 3 || bottom > clip.bottom + 3);
+            if (x || y) {
+              const prev = clipped.get(clip.el);
+              clipped.set(clip.el, { x: x || Boolean(prev?.x), y: y || Boolean(prev?.y) });
+            }
+            if (clip.clipX) { left = Math.max(left, clip.left); right = Math.min(right, clip.right); }
+            if (clip.clipY) { top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); }
+            if (right <= left || bottom <= top) break;
+          }
+        }
+      }
+    }
+    return { rendered, clipped };
+  };
+
+  const push = (issue: DesignIssue) => {
+    totalIssues++;
+    byKind[issue.kind] = (byKind[issue.kind] ?? 0) + 1;
+    if (issue.severity === 'error') {
+      errors++;
+      if (errorSamples.length < limit) errorSamples.push(issue);
+    } else {
+      warnings++;
+      if (warningSamples.length < limit) warningSamples.push(issue);
+    }
+  };
+
+  const docOverflow = Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth));
+  const allElements: Element[] = [];
+  const collectOpen = (root: Document | ShadowRoot) => {
+    for (const el of Array.from(root.querySelectorAll('*'))) {
+      allElements.push(el);
+      if (el.shadowRoot) collectOpen(el.shadowRoot);
+    }
+  };
+  collectOpen(document);
+  const text = observeText();
+  const interactiveRoles = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option']);
+  const interactiveRects: Array<{ el: Element; sel: string; rect: DOMRect }> = [];
+
+  for (const el of allElements) {
+    const tag = el.tagName;
+    if (skipTags.has(tag)) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+    const rect = el.getBoundingClientRect();
+    const hasBox = rect.width >= 1 && rect.height >= 1;
+    if (!hasBox && !text.rendered.has(el)) continue;
+
+    const sel = shortSelector(el);
+    const comp = reactComponentName(el);
+    const meta = comp ? { selector: sel, component: comp } : { selector: sel };
+
+    if (docOverflow > 2 && rect.right > vw + 2 && rect.width > 10) {
+      push({
+        kind: 'horizontal_overflow', severity: 'error', ...meta,
+        message: `Extends ${Math.round(rect.right - vw)}px past viewport right edge (${vw}px).`,
+        styles: { display: style.display, width: style.width, overflowX: style.overflowX, position: style.position },
+      });
+    }
+
+    if (tag === 'IMG') {
+      const img = el as HTMLImageElement;
+      if (img.complete && img.naturalWidth === 0) {
+        push({
+          kind: 'broken_image', severity: 'error', ...meta,
+          message: `Image failed to load (naturalWidth=0, src=${(img.getAttribute('src') || '').slice(0, 80)}).`,
+        });
+      }
+    }
+
+    const clipped = text.clipped.get(el);
+    if (clipped?.x) {
+      push({
+        kind: 'text_clipped', severity: 'warning', ...meta,
+        message: 'Text clipped horizontally (rendered text extends beyond the clipping box).',
+        styles: { overflow: style.overflow, whiteSpace: style.whiteSpace, width: style.width, fontSize: style.fontSize },
+      });
+    } else if (clipped?.y) {
+      push({
+        kind: 'text_clipped', severity: 'warning', ...meta,
+        message: 'Text clipped vertically (rendered text extends beyond the clipping box).',
+        styles: { overflowY: style.overflowY, height: style.height, lineHeight: style.lineHeight, fontSize: style.fontSize },
+      });
+    }
+
+    if (text.rendered.has(el)) {
+      const fontSize = Number.parseFloat(style.fontSize || '16');
+      if (Number.isFinite(fontSize) && fontSize > 0 && fontSize < 11) {
+        push({
+          kind: 'tiny_font', severity: 'warning', ...meta,
+          message: `Font size ${fontSize}px is below readable floor (11px).`,
+          styles: { fontSize: style.fontSize },
+        });
+      }
+      const fgRaw = parseRgba(style.color);
+      if (fgRaw && fgRaw[3] > 0) {
+        const bg = resolveEffectiveBg(el);
+        if (bg !== null) {
+          const fg: [number, number, number] = fgRaw[3] < 0.999 ? blendOver(fgRaw, bg) : [fgRaw[0], fgRaw[1], fgRaw[2]];
+          const ratio = contrastRatio(fg, bg);
+          const isLarge = fontSize >= 24 || (Number(style.fontWeight) >= 700 && fontSize >= 18.667);
+          const threshold = isLarge ? 3.0 : 4.5;
+          if (ratio < threshold) {
+            push({
+              kind: 'low_contrast', severity: 'error', ...meta,
+              message: `Contrast ratio ${ratio.toFixed(2)}:1 is below WCAG AA ${threshold}:1.`,
+              styles: { color: style.color, backgroundColor: `rgb(${bg.map(v => Math.round(v)).join(',')})`, fontSize: style.fontSize },
+            });
+          }
+        }
+      }
+    }
+
+    const role = (el.getAttribute('role') ?? '').trim().toLowerCase();
+    const isInteractive = ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag) || (interactiveRoles.has(role) && el.getAttribute('aria-disabled') !== 'true');
+    if (isInteractive && hasBox) {
+      interactiveRects.push({ el, sel, rect });
+      if (isMobile && (rect.width < 44 || rect.height < 44)) {
+        push({
+          kind: 'small_touch_target', severity: 'warning', ...meta,
+          message: `Touch target ${Math.round(rect.width)}x${Math.round(rect.height)}px is smaller than 44x44px.`,
+          styles: { width: `${Math.round(rect.width)}px`, height: `${Math.round(rect.height)}px`, padding: style.padding },
+        });
+      }
+    }
+  }
+
+  const stickyEls = allElements.filter(el => {
+    const st = window.getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0 && (st.position === 'fixed' || st.position === 'sticky');
+  });
+  if (stickyEls.length) {
+    for (const item of interactiveRects) {
+      if (stickyEls.some(s => s !== item.el && s.contains(item.el))) continue;
+      const cx = item.rect.left + item.rect.width / 2;
+      const cy = item.rect.top + item.rect.height / 2;
+      if (cx < 0 || cy < 0 || cx > vw || cy > vh) continue;
+      const topEl = document.elementFromPoint(cx, cy);
+      if (topEl && topEl !== item.el && !item.el.contains(topEl)) {
+        const occluder = stickyEls.find(s => s !== item.el && !item.el.contains(s) && (s === topEl || s.contains(topEl)));
+        if (occluder) {
+          push({
+            kind: 'sticky_occlusion', severity: 'error', selector: item.sel,
+            message: `Interactive control is covered by sticky/fixed element ${shortSelector(occluder)} at viewport (${Math.round(cx)}, ${Math.round(cy)}).`,
+            styles: { occluder: shortSelector(occluder), position: window.getComputedStyle(occluder).position },
+          });
+        }
+      }
+    }
+  }
+
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    for (const el of allElements) {
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      const animName = st.animationName;
+      const durSec = Number.parseFloat(st.animationDuration || '0');
+      if (animName && animName !== 'none' && st.animationPlayState === 'running' && durSec > 0.05) {
+        push({
+          kind: 'reduced_motion_ignored', severity: 'warning', selector: shortSelector(el),
+          message: `CSS animation "${animName}" (${st.animationDuration}) still runs under prefers-reduced-motion: reduce.`,
+          styles: { animationName: animName, animationDuration: st.animationDuration, animationIterationCount: st.animationIterationCount },
+        });
+      }
+    }
+  }
+
+  for (let i = 0; i < interactiveRects.length; i++) {
+    for (let j = i + 1; j < interactiveRects.length; j++) {
+      const a = interactiveRects[i]!;
+      const b = interactiveRects[j]!;
+      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      const ix = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+      const iy = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+      if (ix > 4 && iy > 4) {
+        push({
+          kind: 'element_overlap', severity: 'error', selector: a.sel,
+          message: `Interactive element overlaps with ${b.sel} by ${Math.round(ix)}x${Math.round(iy)}px.`,
+        });
+      }
+    }
+  }
+
+  const issues = errorSamples.length >= limit
+    ? errorSamples.slice(0, limit)
+    : [...errorSamples, ...warningSamples.slice(0, limit - errorSamples.length)];
+  const score = Math.max(0, 100 - errors * 15 - warnings * 5);
+  return {
+    viewport: { width: vw, height: vh }, colorScheme: scheme, passed: errors === 0, score,
+    summary: { errors, warnings, horizontalOverflowPx: docOverflow, byKind, scannedElements: allElements.length, totalIssues, issuesTruncated: totalIssues > issues.length },
+    issues,
+  };
+}
