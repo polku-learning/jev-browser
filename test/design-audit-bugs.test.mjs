@@ -406,3 +406,45 @@ test('design_audit observes composed text and the real clipping edge even withou
     contrast: ['#contents-text','#scroll-text'],
   });
 });
+
+test('design_audit uses the actual overflow clip margin and origin, not the scrollport (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 700 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;background:white;color:#111;font:16px/20px sans-serif}
+    .case{width:140px;height:20px;margin-bottom:75px;overflow:clip}</style>
+    <div id="allowed-margin" class="case" style="overflow-clip-margin:20px"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="beyond-margin" class="case" style="overflow-clip-margin:20px"><span>First line<br>Second line<br><span class="last">Third line</span></span></div>
+    <div id="hidden-margin" class="case" style="overflow:hidden;overflow-clip-margin:20px"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="border-origin" class="case" style="border-bottom:20px solid #ddd;overflow-clip-margin:border-box"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="content-origin" class="case" style="padding-bottom:20px;overflow-clip-margin:content-box"><span>First line<br><span class="last">Second line</span></span></div>
+    <div id="allowed-left" class="case" style="overflow:clip;overflow-clip-margin:20px;margin-left:60px;white-space:nowrap"><span class="last" style="position:relative;left:-12px">Outside client edge</span></div>
+  `);
+  const facts = await page.evaluate(() => Object.fromEntries(['allowed-margin','beyond-margin','hidden-margin','border-origin','content-origin','allowed-left'].map(id => {
+    const owner = document.getElementById(id), line = owner.querySelector('.last');
+    const box = owner.getBoundingClientRect(), text = line.getBoundingClientRect();
+    const hit = document.elementFromPoint(id === 'allowed-left' ? text.left + 2 : text.left + text.width / 2, text.top + text.height / 2);
+    const st = getComputedStyle(owner);
+    return [id, {
+      margin: st.getPropertyValue('overflow-clip-margin'),
+      textBottom: text.bottom, clientBottom: box.top + owner.clientTop + owner.clientHeight,
+      textLeft: text.left, clientLeft: box.left + owner.clientLeft,
+      hit: hit === line || line.contains(hit),
+    }];
+  })));
+  assert.ok(facts['allowed-margin'].textBottom > facts['allowed-margin'].clientBottom + 3);
+  assert.ok(facts['beyond-margin'].textBottom > facts['beyond-margin'].clientBottom + 20);
+  assert.equal(facts['beyond-margin'].hit, false);
+  assert.equal(facts['hidden-margin'].hit, false);
+  // Older engines may not implement all computed values. The actual visible line is the oracle.
+  assert.equal(facts['allowed-margin'].hit, facts['allowed-margin'].margin.includes('20px'));
+  assert.equal(facts['border-origin'].hit, facts['border-origin'].margin.includes('border-box'));
+  assert.equal(facts['content-origin'].hit, !facts['content-origin'].margin.includes('content-box'));
+  assert.ok(facts['allowed-left'].textLeft < facts['allowed-left'].clientLeft - 3);
+  assert.equal(facts['allowed-left'].hit, facts['allowed-left'].margin.includes('20px'));
+  const result = await runDesignAudit(page);
+  const expected = Object.entries(facts).filter(([, fact]) => !fact.hit).map(([id]) => '#' + id);
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector), expected);
+});

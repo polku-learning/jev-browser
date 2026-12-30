@@ -149,11 +149,25 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     const bounds = el.getBoundingClientRect();
     const scaleX = el instanceof HTMLElement && el.offsetWidth > 0 ? bounds.width / el.offsetWidth : 1;
     const scaleY = el instanceof HTMLElement && el.offsetHeight > 0 ? bounds.height / el.offsetHeight : 1;
-    const left = bounds.left + el.clientLeft * scaleX, top = bounds.top + el.clientTop * scaleY;
+    let left = bounds.left + el.clientLeft * scaleX, top = bounds.top + el.clientTop * scaleY;
+    let right = left + el.clientWidth * scaleX, bottom = top + el.clientHeight * scaleY;
+    // Dual-axis clip has the overflow clip edge. Mixed clip/visible has different
+    // actual paint behavior across engines; its measurement is tracked in #317.
+    if (st.overflowX === 'clip' && st.overflowY === 'clip') {
+      const parts = st.getPropertyValue('overflow-clip-margin').trim().split(/\s+/);
+      const border = parts.includes('border-box'), content = parts.includes('content-box');
+      const margin = Number.parseFloat(parts.find(part => part.endsWith('px')) ?? '0');
+      const outset = Number.isFinite(margin) && margin >= 0 ? margin : 0;
+      const padding = (value: string) => Number.parseFloat(value) || 0;
+      left = (border ? bounds.left : left + (content ? padding(st.paddingLeft) * scaleX : 0)) - outset * scaleX;
+      right = (border ? bounds.right : right - (content ? padding(st.paddingRight) * scaleX : 0)) + outset * scaleX;
+      top = (border ? bounds.top : top + (content ? padding(st.paddingTop) * scaleY : 0)) - outset * scaleY;
+      bottom = (border ? bounds.bottom : bottom - (content ? padding(st.paddingBottom) * scaleY : 0)) + outset * scaleY;
+    }
     const clamped = Number.parseInt(st.getPropertyValue('-webkit-line-clamp') || st.getPropertyValue('line-clamp'), 10) > 0;
     return {
-      el, left, top, right: left + el.clientWidth * scaleX, bottom: top + el.clientHeight * scaleY,
-      clipX, clipY, warnX: clipX && clipsText(st.overflowX) && !clamped,
+      el, left, top, right, bottom, clipX, clipY,
+      warnX: clipX && clipsText(st.overflowX) && !clamped,
       warnY: clipY && clipsText(st.overflowY) && !clamped,
     };
   };
