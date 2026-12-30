@@ -237,14 +237,41 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
     const parent = recordNodes.findIndex(other => other !== el && composedContains(other, el) && !recordNodes.some(between => between !== other && between !== el && composedContains(other, between) && composedContains(between, el)));
     return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select') && !isEditable(el) && !el.querySelector('input,textarea,select') && !hasEditableDescendant(el), context: normalize(composedContextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || composedContains(el, node) ? [i] : []) };
   });
-  const busyCandidates = new Set<Element>(visited);
-  if (scopedRoots?.length) {
-    for (const root of scopedRoots) {
-      let node: Element | null = root;
-      while (node) { busyCandidates.add(node); node = parentAcrossShadow(node); }
+  const qualifiesBusy = (el: Element): boolean =>
+    el.getAttribute('aria-busy') === 'true' &&
+    visible(el) &&
+    !(excludedRoots?.length && withinSemanticRoots(el, excludedRoots)) &&
+    (!scopedRoots?.length || withinSemanticRoots(el, scopedRoots) || scopedRoots.some(root => composedContains(el, root)));
+  const hasVisibleBusy = (): boolean => {
+    if (scopedRoots?.length) {
+      for (const root of scopedRoots) {
+        for (let node: Element | null = root; node; node = parentAcrossShadow(node)) {
+          if (qualifiesBusy(node)) return true;
+        }
+      }
     }
-  }
-  const busy = [...busyCandidates].some(el => el.getAttribute('aria-busy') === 'true' && visible(el) && !(excludedRoots?.length && withinSemanticRoots(el, excludedRoots)));
+    const roots: (Document | ShadowRoot | Element)[] = scopedRoots?.length ? [...new Set(scopedRoots)] : [document];
+    const seen = new Set<Document | ShadowRoot | Element>();
+    let scanned = 0;
+    for (let index = 0; index < roots.length && scanned <= 20000; index++) {
+      const root = roots[index]!;
+      if (seen.has(root)) continue;
+      seen.add(root);
+      if (root instanceof Element) {
+        if (qualifiesBusy(root)) return true;
+        if (root.shadowRoot) roots.push(root.shadowRoot);
+      }
+      for (const el of root.querySelectorAll('[aria-busy="true"]')) {
+        if (qualifiesBusy(el)) return true;
+      }
+      for (const el of root.querySelectorAll('*')) {
+        if (++scanned > 20000) break;
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return false;
+  };
+  const busy = hasVisibleBusy();
   return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy };
 }
 

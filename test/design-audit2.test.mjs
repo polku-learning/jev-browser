@@ -69,6 +69,46 @@ test('design_audit accounts for ancestor group opacity in contrast (#320)', asyn
   assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#opacity', '#equiv']);
 });
 
+test('design_audit resolves opaque panel contrast over an ancestor gradient (#320)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>
+      body{margin:0;color:#111;background:white;font:16px/20px sans-serif}
+      .under{background-image:linear-gradient(red,blue);width:220px;padding:10px}
+      .panel,.control{background:white;color:#ccc;width:200px;height:44px}
+    </style>
+    <div class=under><p id=panel class=panel>Opaque panel text</p></div>
+    <p id=control class=control>Identical visible text</p>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#panel', '#control']);
+});
+
+test('design_audit keeps backing gradient under outer group opacity inconclusive (#320)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>
+      body{margin:0;color:#111;background:white;font:16px/20px sans-serif}
+      .under{background-image:linear-gradient(red,blue);width:220px;padding:10px}
+      .wrap{opacity:.5}
+      .panel,.control{background:white;color:#ccc;width:200px;height:44px}
+    </style>
+    <div class=under>
+      <div class=wrap><p id=exposed class=panel>Panel through group</p></div>
+      <p id=translucent style="background:rgba(255,255,255,.5);color:#ccc;width:200px;height:44px">Translucent panel</p>
+    </div>
+    <p id=control class=control>Identical visible text</p>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#control']);
+});
+
 test('design_audit ignores defects in an inert opacity-zero subtree (#319)', async t => {
   const browser = await fixtureBrowser();
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -82,6 +122,24 @@ test('design_audit ignores defects in an inert opacity-zero subtree (#319)', asy
     <div class="group" inert>
       <button id="one">1</button><button id="two">2</button>
     </div>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  assert.equal(result.passed, true);
+  assert.equal(result.runs[0].issues.length, 0);
+});
+
+test('design_audit ignores nested inert opacity-zero subtree regardless of ancestor order (#319)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;color:#111;background:white}
+    .zero{opacity:0;position:absolute;left:10px;top:10px}
+    .zero button{width:22px;height:22px;position:absolute;left:0;top:0}
+    #normal{position:absolute;left:100px;top:100px;width:80px;height:44px}</style>
+    <section inert><div class=zero><button id=one>1</button><button id=two>2</button></div></section>
+    <button id=normal>OK</button>
   `);
   const result = await runDesignAudit(page, { maxIssues: 100 });
   assert.equal(result.passed, true);
@@ -117,6 +175,47 @@ test('design_audit reports mixed-axis clipping only when actual paint is clipped
     result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector),
     expected
   );
+});
+
+test('design_audit observes mixed-axis clipping consistently through an open ShadowRoot (#317)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;background:white;color:#111;font:16px/20px sans-serif}
+    #host{display:block;position:relative;left:60px;width:140px;height:40px}
+    .c{width:140px;height:20px;margin-left:60px;white-space:nowrap;overflow-clip-margin:20px;overflow-x:clip;overflow-y:visible}
+    .c span{position:relative;left:-12px;background:white;color:#111}</style>
+    <div id=host></div><div id=light class=c><span>Clipped?</span></div>
+    <script>host.attachShadow({mode:'open'}).innerHTML='<style>.c{width:140px;height:20px;white-space:nowrap;overflow-clip-margin:20px;overflow-x:clip;overflow-y:visible}.c span{position:relative;left:-12px;background:white;color:#111}</style><div id=shadowclip class=c><span id=shadowtext>Clipped?</span></div>'</script>
+  `);
+  const facts = await page.evaluate(() => {
+    const composedHit = (x, y) => {
+      let root = document;
+      for (let hops = 0; hops < 16; hops++) {
+        const hit = root.elementFromPoint(x, y);
+        if (!hit) return null;
+        if (hit.shadowRoot) { root = hit.shadowRoot; continue; }
+        return hit;
+      }
+      return null;
+    };
+    const visible = el => {
+      const rect = el.getBoundingClientRect();
+      const hit = composedHit(rect.left + 2, rect.top + rect.height / 2);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    };
+    return {
+      light: visible(document.querySelector('#light span')),
+      shadow: visible(document.getElementById('host').shadowRoot.getElementById('shadowtext')),
+    };
+  });
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  const expected = [];
+  if (!facts.light) expected.push('#light');
+  if (!facts.shadow) expected.push('#shadowclip');
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector).sort(), expected.sort());
 });
 
 test('design_audit repeats shorter animation lists across animation names (#323)', async t => {

@@ -94,19 +94,17 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     let cur: Element | null = el;
     while (cur) {
       const st = window.getComputedStyle(cur);
-      let bg: [number, number, number, number] = [0, 0, 0, 0];
-      if (st.display !== 'contents') {
-        if (st.backgroundImage && st.backgroundImage !== 'none') return null;
-        const parsed = parseRgba(st.backgroundColor);
-        if (!parsed) return null;
-        bg = parsed;
-      }
       const opacityRaw = Number(st.opacity);
       const opacity = Number.isFinite(opacityRaw) ? Math.max(0, Math.min(1, opacityRaw)) : 1;
-      if (cur === el) {
-        bgBuf = bg;
-        fgBuf = over(fgRaw, bg);
-      } else {
+      const opaque = bgBuf[3] >= 1 && fgBuf[3] >= 1;
+      if (!opaque) {
+        let bg: [number, number, number, number] = [0, 0, 0, 0];
+        if (st.display !== 'contents') {
+          if (st.backgroundImage && st.backgroundImage !== 'none') return null;
+          const parsed = parseRgba(st.backgroundColor);
+          if (!parsed) return null;
+          bg = parsed;
+        }
         bgBuf = over(bgBuf, bg);
         fgBuf = over(fgBuf, bg);
       }
@@ -204,9 +202,23 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     return false;
   };
 
+  const hitChain = (x: number, y: number): Element[] => {
+    const chain: Element[] = [];
+    let root: Document | ShadowRoot = document;
+    for (let hops = 0; hops < 16; hops++) {
+      const hit: Element | null = root.elementFromPoint(x, y);
+      if (!hit) break;
+      chain.push(hit);
+      if (hit.shadowRoot) root = hit.shadowRoot;
+      else break;
+    }
+    return chain;
+  };
+
   const mixedOverflowObserved = (el: Element, x: number, y: number): boolean => {
-    const hit = document.elementFromPoint(x, y);
-    if (!hit) return false;
+    const chain = hitChain(x, y);
+    const hit = chain[chain.length - 1];
+    if (!hit || hit.shadowRoot) return false;
     if (isComposedAncestor(el, hit)) return false;
     return isComposedAncestor(hit, el);
   };
@@ -298,12 +310,13 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
 
   const isInertHidden = (el: Element): boolean => {
     let inert = false;
+    let hidden = false;
     for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
       const st = window.getComputedStyle(cur);
       if (cur.hasAttribute('inert')) inert = true;
-      if (inert && Number(st.opacity) === 0) return true;
+      if (Number(st.opacity) === 0) hidden = true;
     }
-    return false;
+    return inert && hidden;
   };
   for (const el of allElements) {
     const tag = el.tagName;
@@ -397,18 +410,6 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     const st = window.getComputedStyle(el);
     return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0 && (st.position === 'fixed' || st.position === 'sticky');
   });
-  const hitChain = (x: number, y: number): Element[] => {
-    const chain: Element[] = [];
-    let root: Document | ShadowRoot = document;
-    for (let hops = 0; hops < 16; hops++) {
-      const hit: Element | null = root.elementFromPoint(x, y);
-      if (!hit) break;
-      chain.push(hit);
-      if (hit.shadowRoot) root = hit.shadowRoot;
-      else break;
-    }
-    return chain;
-  };
   if (stickyEls.length) {
     for (const item of interactiveRects) {
       if (stickyEls.some(s => s !== item.el && (s.contains(item.el) || isComposedAncestor(s, item.el)))) continue;
