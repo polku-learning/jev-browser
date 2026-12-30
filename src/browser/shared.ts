@@ -29,6 +29,8 @@ export interface CarriedState {
   context: string;
 }
 
+export type MatchedNetworkResponse = NonNullable<RunResult['matchedNetwork']>[number];
+
 export interface ContinuationState {
   resolutions?: ResolvedInput[];
   carried?: CarriedState;
@@ -36,6 +38,7 @@ export interface ContinuationState {
   origin: string;
   instruction: string;
   options: RunOptions;
+  networkMatches: ReadonlyMap<number, MatchedNetworkResponse>;
   checkpoints: GoalCheckpoint[];
   checkpointedInputs: string[];
   pendingUnknown?: PendingCommitState;

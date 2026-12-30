@@ -7,6 +7,7 @@ import {
   unknownNonCommit,
   type ContinuationState,
   type GoalExecution,
+  type MatchedNetworkResponse,
 } from './shared.js';
 
 export interface ContinuationHost {
@@ -23,6 +24,12 @@ export function storedRunOptions(options: RunOptions): RunOptions {
     ...(options.semanticInputs ? { semanticInputs: structuredClone(options.semanticInputs) } : {}),
     ...(options.values ? { values: structuredClone(options.values) } : {}),
     ...(options.expect ? { expect: structuredClone(options.expect) } : {}),
+    ...(options.expectNetwork ? { expectNetwork: structuredClone(options.expectNetwork) } : {}),
+    ...(options.postAudit ? { postAudit: options.postAudit.map(request => ({
+      ...request,
+      actual: 'locator' in request.actual ? { ...request.actual } : structuredClone(request.actual),
+    })) } : {}),
+    ...(options.postJudge ? { postJudge: structuredClone(options.postJudge) } : {}),
     ...(options.exclude ? { exclude: [...options.exclude] } : {}),
   };
 }
@@ -77,6 +84,7 @@ export function attachContinuation(
   execution: GoalExecution,
   instruction: string,
   options: RunOptions,
+  networkMatches: ReadonlyMap<number, MatchedNetworkResponse>,
   existingId?: string,
 ): RunResult {
   const { result, error, pendingUnknown, verifiedActionKeys, carried, resolutions } = execution;
@@ -106,6 +114,7 @@ export function attachContinuation(
     origin: pageOrigin(host.page()),
     instruction,
     options: storedRunOptions(options),
+    networkMatches: structuredClone(networkMatches),
     checkpoints: structuredClone(checkpoints),
     checkpointedInputs: [...new Set(checkpoints.flatMap(checkpoint => checkpoint.inputPaths))],
     ...(pendingUnknown ? { pendingUnknown: structuredClone(pendingUnknown) } : {}),
