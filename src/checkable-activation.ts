@@ -214,6 +214,32 @@ async function readCheckableState(input: ElementHandle<Element>): Promise<Checka
   });
 }
 
+async function setCheckedVisibleCheckable(target: Target, desired: boolean, time: TimeOptions): Promise<void> {
+  const owned = 'count' in target ? await (target as Locator).elementHandle({ timeout: time.timeout }) : null;
+  const handle = owned ?? (target as ElementHandle<Element>);
+  try {
+    let state = handle ? await readCheckableState(handle).catch(() => null) : null;
+    if (!state) {
+      await target.setChecked(desired, time);
+      return;
+    }
+    if (state.indeterminate) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await target.click(time);
+        time.signal.throwIfAborted();
+        state = await readCheckableState(handle).catch(() => null);
+        if (state && !state.indeterminate && state.checked === desired) return;
+      }
+      throw new Error(`Clicking did not resolve the indeterminate checkbox to checked=${desired}.`);
+    }
+    await target.setChecked(desired, time);
+    state = await readCheckableState(handle).catch(() => null);
+    if (!state || state.checked !== desired || state.indeterminate) throw new Error(`Setting checked did not produce checked=${desired} without indeterminate.`);
+  } finally {
+    await owned?.dispose().catch(() => undefined);
+  }
+}
+
 export async function setCheckedOrActivateHiddenCheckable(
   target: Target,
   desired: boolean,
@@ -221,7 +247,7 @@ export async function setCheckedOrActivateHiddenCheckable(
 ): Promise<void> {
   const resolved = await resolveHiddenCheckable(target, time);
   if (!resolved) {
-    await target.setChecked(desired, time);
+    await setCheckedVisibleCheckable(target, desired, time);
     return;
   }
 
