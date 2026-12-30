@@ -53,7 +53,7 @@ export function effectiveDisabled(el: Element): boolean {
     const aria = node.getAttribute('aria-disabled');
     if (aria === 'true') return true;
     if (aria === 'false') return false;
-    if (node instanceof HTMLFieldSetElement && node.disabled) {
+    if (node.tagName === 'FIELDSET' && (node as HTMLFieldSetElement).disabled) {
       const firstLegend = node.querySelector(':scope > legend');
       if (!firstLegend || !firstLegend.contains(el)) return true;
     }

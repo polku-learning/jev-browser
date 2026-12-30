@@ -304,6 +304,10 @@ export class NativeBrowser extends BrowserEvents {
         return this.executeResolved(c,await this.target(c),op);
       case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(async () => { await page.keyboard.press(c.key); this.noteChooserTrigger(false); });
       case 'fill_form': {
+        await Promise.all(c.fields.map(async field => {
+          const target = await this.target(field);
+          if ('count' in target && await target.count() !== 1) throw new BrowserError('INVALID_ARGUMENT', 'Every form field must resolve to exactly one observed element before filling.');
+        }));
         const applied: string[] = [];
         return this.action(async () => {
           for (const field of c.fields) {
