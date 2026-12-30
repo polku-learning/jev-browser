@@ -63,12 +63,13 @@ export function recordCounts(snapshot: Snapshot): Map<string, number> {
 function sourceMatches(input: InputBinding, source: TextEvidence): boolean {
   const value=input.value,text=source.text;
   if(input.resolution){
+    if (Array.isArray(value) && value.length !== 1) return false;
     const labels=input.resolution.options.map(option=>option.label),values=input.resolution.options.map(option=>option.value);
-    return (Array.isArray(value)?[labels.join(', '),values.join(', ')]:[...labels,...values]).some(value=>normalized(value)===normalized(text));
+    return (Array.isArray(value)?[...labels,...values]:[...labels,...values]).some(value=>normalized(value)===normalized(text));
   }
   if (typeof value === 'boolean') return source.value !== undefined ? source.value === value : (value ? ['true','on'] : ['false','off']).includes(source.text.trim().toLowerCase());
   if (value === null) return false;
-  if (Array.isArray(value)) return normalized(value.join(', ')) === normalized(text);
+  if (Array.isArray(value)) return value.length === 1 && normalized(String(value[0])) === normalized(text);
   return normalized(String(value)) === normalized(text);
 }
 

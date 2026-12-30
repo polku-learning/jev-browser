@@ -63,7 +63,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
   const retries=options.decisionRetries??2;
   if(!Number.isSafeInteger(retries)||retries<0||retries>2)throw new BrowserError('INVALID_ARGUMENT','decisionRetries must be 0, 1, or 2.');
   const steps: ActResult[] = [], effects: RunEffect[] = [], checkpoints: GoalCheckpoint[] = structuredClone(seed.checkpoints??[]), captures = new Set<Captured>();
-  const usage: DecisionUsage = { requests: 0, questions: 0, serialDecisionDepth: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 };
+  const usage: DecisionUsage = { requests: 0, questions: 0, serialDecisionDepth: 0, inputTokens: 0, outputTokens: 0, providerMs: 0, reportedRequests: 0, unreportedRequests: 0 };
   const runStartedAt = performance.now();
   const timings = { observationMs: 0, actionMs: 0, waitMs: 0 };
   const regionIndexes:RegionIndex[]=[],regionHistory:NonNullable<RunResult['regions']>=[];

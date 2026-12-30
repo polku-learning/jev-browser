@@ -131,8 +131,8 @@ export function normalizeTemporalInput(inputType: string, raw: string): string {
 
 async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
   const readMeta = (el: Element) => {
-    if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
-    if (el instanceof HTMLTextAreaElement) return { tag: 'textarea' as const, type: '', value: el.value };
+    if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value, maxLength: el.maxLength };
+    if (el instanceof HTMLTextAreaElement) return { tag: 'textarea' as const, type: '', value: el.value, maxLength: el.maxLength };
     if (el instanceof HTMLElement && el.isContentEditable) return { tag: 'contenteditable' as const, type: '', value: el.innerText };
     return { tag: 'other' as const, type: '', value: '' };
   };
@@ -149,6 +149,9 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
   if (meta.tag === 'input' || meta.tag === 'textarea') {
     const readVal = (el: Element) => (el as HTMLInputElement | HTMLTextAreaElement).value;
     const after = await ('count' in target ? (target as Locator).evaluate(readVal) : (target as ElementHandle<Element>).evaluate(readVal)).catch(() => value);
+    if (after !== value && typeof meta.maxLength === 'number' && meta.maxLength >= 0 && value.length > meta.maxLength) {
+      throw new BrowserError('INVALID_ARGUMENT', 'The native maxlength constraint prevented the requested value from being entered.');
+    }
     if (after !== value) {
       const forceSet = (el: Element, next: string) => {
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;

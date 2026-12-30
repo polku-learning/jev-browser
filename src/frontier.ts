@@ -8,6 +8,8 @@ export interface DecisionUsage {
   inputTokens: number;
   outputTokens: number;
   providerMs: number;
+  reportedRequests: number;
+  unreportedRequests: number;
 }
 
 export const emptyDecisionUsage = (): DecisionUsage => ({
@@ -17,6 +19,8 @@ export const emptyDecisionUsage = (): DecisionUsage => ({
   inputTokens: 0,
   outputTokens: 0,
   providerMs: 0,
+  reportedRequests: 0,
+  unreportedRequests: 0,
 });
 
 const MAX_QUESTIONS = 64;
@@ -98,10 +102,13 @@ export async function decideFrontier(
       options.usage.requests++;
       options.usage.questions += Object.keys(part.questions).length;
       const result = await engine.decide(part, { signal, maxRetries: options.maxRetries });
-      // A received response consumed work even if a sibling fails or its answers
-      // are invalid. Unreported server-side work cannot be inferred here.
-      options.usage.inputTokens += result.usage?.input_tokens ?? 0;
-      options.usage.outputTokens += result.usage?.output_tokens ?? 0;
+      if (result.usage) {
+        options.usage.reportedRequests++;
+        options.usage.inputTokens += result.usage.input_tokens;
+        options.usage.outputTokens += result.usage.output_tokens;
+      } else {
+        options.usage.unreportedRequests++;
+      }
       for (const [id, question] of Object.entries(part.questions)) {
         const answer = result.answers?.[id];
         if (!answer || !Object.hasOwn(question.criteria, answer.choice) || !Number.isFinite(answer.confidence) || answer.confidence < 0 || answer.confidence > 1)
@@ -134,10 +141,12 @@ export async function decideFrontier(
     answers,
     ...(model ? { model } : {}),
     ...(models.length ? { models } : {}),
-    usage: {
-      input_tokens: results.reduce((sum, result) => sum + (result.usage?.input_tokens ?? 0), 0),
-      output_tokens: results.reduce((sum, result) => sum + (result.usage?.output_tokens ?? 0), 0),
-    },
+    ...(results.every(result => result.usage) ? {
+      usage: {
+        input_tokens: results.reduce((sum, result) => sum + (result.usage?.input_tokens ?? 0), 0),
+        output_tokens: results.reduce((sum, result) => sum + (result.usage?.output_tokens ?? 0), 0),
+      },
+    } : {}),
     elapsedMs: performance.now() - started,
   };
   return prepared ? prepared.finalize(merged) : merged;

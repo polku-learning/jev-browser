@@ -8,18 +8,19 @@ export async function applyPreviewCss(
   page: Page,
   request: { action: 'apply' | 'clear'; css?: string; id?: string },
 ): Promise<{ status: 'applied' | 'cleared'; id: string; activeCount: number }> {
-  const id = (request.id?.trim() || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const id = request.id?.trim() || 'default';
   return page.evaluate(({ action, css, patchId }) => {
     const attr = 'data-jev-preview-css';
+    const selector = `style[${attr}="${patchId.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
     if (action === 'clear') {
       if (patchId === 'all') {
         document.querySelectorAll(`style[${attr}]`).forEach(el => el.remove());
       } else {
-        document.querySelector(`style[${attr}="${patchId}"]`)?.remove();
+        document.querySelector(selector)?.remove();
       }
       return { status: 'cleared' as const, id: patchId, activeCount: document.querySelectorAll(`style[${attr}]`).length };
     }
-    let style = document.querySelector<HTMLStyleElement>(`style[${attr}="${patchId}"]`);
+    let style = document.querySelector<HTMLStyleElement>(selector);
     if (!style) {
       style = document.createElement('style');
       style.setAttribute(attr, patchId);
