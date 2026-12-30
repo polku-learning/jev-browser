@@ -304,17 +304,22 @@ export class NativeBrowser extends BrowserEvents {
         return this.executeResolved(c,await this.target(c),op);
       case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(async () => { await page.keyboard.press(c.key); this.noteChooserTrigger(false); });
       case 'fill_form': {
-        const fields = await Promise.all(c.fields.map(async field => {
-          const target = await this.target(field);
-          if ('count' in target && await target.count() !== 1) throw new BrowserError('INVALID_ARGUMENT', 'Every form field must resolve to exactly one observed element before filling.');
-          return { field, target };
-        }));
+        const applied: string[] = [];
         return this.action(async () => {
-          for (const { field, target } of fields) {
+          for (const field of c.fields) {
             op.signal.throwIfAborted();
+            let target: Locator | ElementHandle<Element>;
+            try {
+              target = await this.target(field);
+              if ('count' in target && await target.count() !== 1) throw new BrowserError('INVALID_ARGUMENT', 'Every form field must resolve to exactly one observed element before filling.');
+            } catch (error) {
+              if (applied.length) throw new BrowserError('STALE_TARGET', `Partially applied fill_form: ${applied.length} of ${c.fields.length} fields filled before the next field became stale. Observe again before retrying.`, { cause: error instanceof Error ? error : undefined });
+              throw error;
+            }
             if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await setCheckedOrActivateHiddenCheckable(target, field.value, time); }
             else if (field.type === 'combobox') { if (typeof field.value === 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Combobox values must be strings.'); await target.selectOption(field.value, time); }
             else { if (typeof field.value !== 'string') throw new BrowserError('INVALID_ARGUMENT', 'Text values must be strings.'); await fillRobust(target, field.value, time); }
+            applied.push(field.ref ?? field.target ?? 'field');
           }
         });
       }

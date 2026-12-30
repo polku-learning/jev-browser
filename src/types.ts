@@ -42,7 +42,7 @@ export interface TextEvidence {
   frame: number;
   text: string;
   context: string;
-  value?: boolean;
+  value?: boolean | 'mixed';
   /** The displayed text exceeded 700 characters and `text` holds only its start: context, never copied or compared evidence. */
   truncated?: boolean;
 }

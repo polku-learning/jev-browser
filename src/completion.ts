@@ -70,7 +70,9 @@ function sourceMatches(input: InputBinding, source: TextEvidence): boolean {
   if (typeof value === 'boolean') return source.value !== undefined ? source.value === value : (value ? ['true','on'] : ['false','off']).includes(source.text.trim().toLowerCase());
   if (value === null) return false;
   if (Array.isArray(value)) return value.length === 1 && normalized(String(value[0])) === normalized(text);
-  return normalized(String(value)) === normalized(text);
+  const raw = String(value);
+  if (/\n|  /.test(raw)) return raw === text;
+  return normalized(raw) === normalized(text);
 }
 
 /** Identify a new read-only record locally, then select its field evidence.

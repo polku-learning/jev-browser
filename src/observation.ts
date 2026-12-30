@@ -152,7 +152,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       changeKeys[frameIndex] = observed.changeKey;
       // A frame where the scope matched nothing yet is watched whole, so the scope appearing there still counts as progress.
       frames.set(frameIndex, { frame, rawURL: frameURL, runtimeHandle, ...(roots?.length ? { roots } : {}), ...(excluded?.length ? { excludedRoots: excluded } : {}) });
-      data.busy ||= observed.busy;
+      if (!options.scope || roots?.length) data.busy ||= observed.busy;
       for (const [index, handle] of properties) {
         owned.push(handle);
         const description = observed.elements[Number(index)];

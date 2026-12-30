@@ -24,6 +24,17 @@ export type NormalizedResult =
 const COMPACT_COMMANDS = new Set(['snapshot', 'snapshot_diff', 'find_elements']);
 const IMAGE_COMMANDS = new Set(['screenshot', 'take_screenshot', 'screen']);
 
+function collectTransformed(original: unknown, redacted: unknown, path: string, fields: string[]): void {
+  if (typeof original === 'string' && typeof redacted === 'string' && original !== redacted) { fields.push(path); return; }
+  if (Array.isArray(original) && Array.isArray(redacted)) { original.forEach((item, index) => collectTransformed(item, redacted[index], `${path}[${index}]`, fields)); return; }
+  if (isRecord(original) && isRecord(redacted)) { for (const key of Object.keys(original)) if (key in redacted) collectTransformed(original[key], redacted[key], path ? `${path}.${key}` : key, fields); }
+}
+function markTransformed(original: unknown, redacted: Record<string, unknown>): Record<string, unknown> {
+  const fields: string[] = [];
+  collectTransformed(original, redacted, '', fields);
+  if (!fields.length) return redacted;
+  return { ...redacted, transformed: { fields, originalValuesUnavailable: true, note: 'Redacted or transformed values are not the original requested values.' } };
+}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -184,13 +195,13 @@ export function normalizeMcpResult(name: string, result: object, redact = true):
   if (name === 'batch_execute') {
     const images: McpImageBlock[] = [];
     const stripped = extractBatchImages(result, images);
-    const metadata = (redact ? redactSecrets(stripped) : stripped) as Record<string, unknown>;
+    const metadata = (redact ? markTransformed(stripped, redactSecrets(stripped) as Record<string, unknown>) : stripped) as Record<string, unknown>;
     return { kind: 'batch', metadata, images };
   }
 
   const images: McpImageBlock[] = [];
   const stripped = extractImagesRecursive(result, images, new WeakSet(), false) as Record<string, unknown>;
-  const metadata = (redact ? redactSecrets(stripped) : stripped) as Record<string, unknown>;
+  const metadata = (redact ? markTransformed(stripped, redactSecrets(stripped) as Record<string, unknown>) : stripped) as Record<string, unknown>;
   return { kind: 'json', metadata, images };
 }
 
