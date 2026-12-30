@@ -1,4 +1,4 @@
-import type { Page } from 'playwright-core';
+import type { JSHandle, Page } from 'playwright-core';
 import { publicURL } from '../observation.js';
 
 export interface CanvasInspectOptions {
@@ -61,17 +61,32 @@ export interface CanvasInspectResult {
  */
 export async function inspectCanvas(page: Page, options: CanvasInspectOptions = {}): Promise<CanvasInspectResult> {
   const selector = options.selector?.trim() || undefined;
+  const target = await page.evaluateHandle(sel => {
+    const canvas = sel
+      ? document.querySelector(sel)
+      : Array.from(document.querySelectorAll('canvas')).sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0];
+    return canvas instanceof HTMLCanvasElement ? canvas : null;
+  }, selector);
+  try {
+    return await inspectSelectedCanvas(page, options, target);
+  } finally {
+    await target.dispose().catch(() => undefined);
+  }
+}
+
+type CanvasSize = { width: number; height: number };
+
+async function inspectSelectedCanvas(page: Page, options: CanvasInspectOptions, target: JSHandle<HTMLCanvasElement | null>): Promise<CanvasInspectResult> {
   const motionWindowMs = Math.min(Math.max(options.motionWindowMs ?? 350, 100), 2000);
 
   // One rAF loop measures FPS and probes the canvas on every frame. `seed` is the probe taken just before the
   // window, so motion between it and the first frame counts too. The canvas is read on each frame rather than
   // only at both ends of the window because periodic motion returns to its starting pose.
-  const measureMotion = async (durationMs: number, seed: number[] | null, targetIndex?: number) => {
-    return page.evaluate(async ({ ms, sel, seed, idx }) => {
-      const canvases = Array.from(document.querySelectorAll('canvas'));
-      const target = sel
-        ? document.querySelector<HTMLCanvasElement>(sel)
-        : idx !== undefined ? canvases[idx] ?? null : canvases.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] ?? null;
+  const measureMotion = async (durationMs: number, seed: number[] | null, size?: CanvasSize) => {
+    return page.evaluate(async ({ ms, target, seed, size }) => {
+      const available = () => Boolean(target?.isConnected && (!size || (target.width === size.width && target.height === size.height)));
+      if (!available()) return { available: false, fps: 0, p95FrameMs: 0, changedPixelRatio: 0 };
+      let live = true;
       const probe = document.createElement('canvas');
       probe.width = 32;
       probe.height = 32;
@@ -99,6 +114,7 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
       const end = last + ms;
       await new Promise<void>(resolve => {
         const tick = (now: number) => {
+          if (!available()) { live = false; resolve(); return; }
           deltas.push(now - last);
           last = now;
           sample();
@@ -107,27 +123,23 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
         };
         requestAnimationFrame(tick);
       });
-      if (!deltas.length) return { fps: 0, p95FrameMs: 0, changedPixelRatio: 0 };
+      if (!deltas.length) return { available: false, fps: 0, p95FrameMs: 0, changedPixelRatio: 0 };
       const sorted = [...deltas].sort((a, b) => a - b);
       const mean = deltas.reduce((s, v) => s + v, 0) / deltas.length;
       const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? mean;
       let changed = 0;
       for (const flag of moved) changed += flag;
       return {
+        available: live,
         fps: mean > 0 ? Math.round((1000 / mean) * 10) / 10 : 0,
         p95FrameMs: Math.round(p95 * 100) / 100,
         changedPixelRatio: Math.round((changed / moved.length) * 1000) / 1000,
       };
-    }, { ms: durationMs, sel: selector, seed, idx: targetIndex });
+    }, { ms: durationMs, target, seed, size });
   };
 
-  const sampleCanvas = async () => page.evaluate((sel) => {
+  const sampleCanvas = async () => page.evaluate(target => {
     const canvases = Array.from(document.querySelectorAll('canvas'));
-    const sorted = [...canvases].sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
-    const target = sel
-      ? document.querySelector<HTMLCanvasElement>(sel)
-      : sorted[0] ?? null;
-    const targetIndex = target ? canvases.indexOf(target) : -1;
     const hook = (globalThis as unknown as { __jevGpuHookV1?: CanvasInspectResult['telemetry'] }).__jevGpuHookV1;
     const telemetry = {
       hookInstalled: Boolean(hook),
@@ -136,7 +148,7 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
       shaderErrors: hook?.shaderErrors ?? [],
       webgpuErrors: hook?.webgpuErrors ?? [],
     };
-    if (!target || !(target instanceof HTMLCanvasElement)) {
+    if (!target?.isConnected) {
       return { found: false as const, canvasCount: canvases.length, telemetry };
     }
     const rect = target.getBoundingClientRect();
@@ -206,40 +218,45 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
       },
       visual,
       pixels,
-      targetIndex,
       telemetry,
     };
-  }, selector);
+  }, target);
 
   const first = await sampleCanvas();
   if (!first.found) {
     return { url: publicURL(page.url()), found: false, canvasCount: first.canvasCount, telemetry: first.telemetry };
   }
 
-  const perf = await measureMotion(motionWindowMs, first.pixels, first.targetIndex >= 0 ? first.targetIndex : undefined);
+  const perf = await measureMotion(motionWindowMs, first.pixels);
   const second = await sampleCanvas();
   const changedPixelRatio = perf.changedPixelRatio;
 
   // Optional CPU-bound vs GPU-fill-bound bottleneck test via temporary 0.5x canvas resolution scaling
   let bottleneck: CanvasInspectResult['bottleneck'];
   if (options.checkBottleneck) {
-    const origSize = { width: first.canvas.width, height: first.canvas.height };
-    const targetIndex = first.targetIndex >= 0 ? first.targetIndex : undefined;
-    const resized = await page.evaluate(({ sel, w, h, idx }) => {
-      const canvases = Array.from(document.querySelectorAll('canvas'));
-      const target = sel
-        ? document.querySelector<HTMLCanvasElement>(sel)
-        : idx !== undefined ? canvases[idx] ?? null : null;
-      if (!target || w < 64 || h < 64) return false;
-      target.width = Math.max(32, Math.floor(w / 2));
-      target.height = Math.max(32, Math.floor(h / 2));
-      return true;
-    }, { sel: selector, w: origSize.width, h: origSize.height, idx: targetIndex });
-    try {
-      if (!resized) {
-        bottleneck = { verdict: 'inconclusive', baselineFps: perf.fps, halfResFps: perf.fps, speedupRatio: 1 };
-      } else {
-        const halfPerf = await measureMotion(Math.min(motionWindowMs, 300), null, targetIndex);
+    bottleneck = { verdict: 'inconclusive', baselineFps: perf.fps, halfResFps: perf.fps, speedupRatio: 1 };
+    const trial = perf.available && second.found ? await page.evaluate(target => {
+      if (!target?.isConnected || target.width < 64 || target.height < 64) return null;
+      const original = { width: target.width, height: target.height };
+      const half = { width: Math.max(32, Math.floor(original.width / 2)), height: Math.max(32, Math.floor(original.height / 2)) };
+      target.width = half.width;
+      target.height = half.height;
+      return { original, half };
+    }, target) : null;
+    if (trial) {
+      let restored = false;
+      let halfPerf;
+      try {
+        halfPerf = await measureMotion(Math.min(motionWindowMs, 300), null, trial.half);
+      } finally {
+        restored = await page.evaluate(({ target, trial }) => {
+          if (!target || target.width !== trial.half.width || target.height !== trial.half.height) return false;
+          target.width = trial.original.width;
+          target.height = trial.original.height;
+          return target.isConnected;
+        }, { target, trial }).catch(() => false);
+      }
+      if (halfPerf.available && restored) {
         const speedupRatio = perf.fps > 0 ? Math.round((halfPerf.fps / perf.fps) * 100) / 100 : 1;
         const verdict = perf.fps >= 55 && halfPerf.fps >= 55
           ? 'vsync_capped'
@@ -250,34 +267,26 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
               : 'inconclusive';
         bottleneck = { verdict, baselineFps: perf.fps, halfResFps: halfPerf.fps, speedupRatio };
       }
-    } finally {
-      if (resized) {
-        await page.evaluate(({ sel, w, h, idx }) => {
-          const canvases = Array.from(document.querySelectorAll('canvas'));
-          const target = sel
-            ? document.querySelector<HTMLCanvasElement>(sel)
-            : idx !== undefined ? canvases[idx] ?? null : null;
-          if (target) { target.width = w; target.height = h; }
-        }, { sel: selector, w: origSize.width, h: origSize.height, idx: targetIndex }).catch(() => undefined);
-      }
     }
   }
 
   // Optional OrbitControls multi-angle sweep
   let orbitSweep: CanvasInspectResult['orbitSweep'];
-  if (options.orbitSweep && first.rect.width >= 40 && first.rect.height >= 40) {
+  if (options.orbitSweep && second.found) {
     orbitSweep = [];
-    const cx = first.rect.x + first.rect.width / 2;
-    const cy = first.rect.y + first.rect.height / 2;
-    const dx = Math.min(140, first.rect.width * 0.3);
-    const dy = Math.min(100, first.rect.height * 0.25);
-    const moves: Array<[string, number, number]> = [
-      ['right', dx, 0],
-      ['up', 0, -dy],
-      ['left', -dx, 0],
-    ];
     let prevPixels = second.pixels;
-    for (const [angle, mx, my] of moves) {
+    for (const angle of ['right', 'up', 'left'] as const) {
+      const rect = await page.evaluate(target => {
+        if (!target?.isConnected) return null;
+        const { x, y, width, height } = target.getBoundingClientRect();
+        return { x, y, width, height };
+      }, target);
+      if (!rect || rect.width < 40 || rect.height < 40) break;
+      const cx = rect.x + rect.width / 2;
+      const cy = rect.y + rect.height / 2;
+      const dx = Math.min(140, rect.width * 0.3);
+      const dy = Math.min(100, rect.height * 0.25);
+      const [mx, my] = angle === 'up' ? [0, -dy] : [angle === 'right' ? dx : -dx, 0];
       await page.mouse.move(cx, cy);
       await page.mouse.down();
       await page.mouse.move(cx + mx, cy + my, { steps: 6 });
@@ -308,12 +317,12 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
     canvasCount: second.canvasCount,
     canvas: second.found ? second.canvas : first.canvas,
     visual: second.found ? second.visual : first.visual,
-    motion: {
+    ...(perf.available && second.found ? { motion: {
       animated: changedPixelRatio > 0.005,
       changedPixelRatio,
       fps: perf.fps,
       p95FrameMs: perf.p95FrameMs,
-    },
+    } } : {}),
     ...(bottleneck ? { bottleneck } : {}),
     telemetry: second.telemetry,
     ...(orbitSweep ? { orbitSweep } : {}),
