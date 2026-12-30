@@ -264,11 +264,13 @@ export interface OracleCheckParams {
   readonly browser?: JevBrowser;
   readonly actors: Readonly<Record<string, JevBrowser>>;
   readonly completedSteps: readonly CompletedTraceStep[];
+  readonly requireOracle: boolean;
   readonly signal?: AbortSignal;
 }
 
 export async function runDeterministicOracle(params: OracleCheckParams): Promise<TraceReplayFailure | undefined> {
-  const { adapter, trace, phase, stepIndex, step, actor, expectedState, browser, actors, completedSteps, signal } = params;
+  const { adapter, trace, phase, stepIndex, step, actor, expectedState, browser, actors, completedSteps, requireOracle, signal } = params;
+  let verified = false;
   const oracleCtx: TraceOracleContext = {
     phase,
     stepIndex,
@@ -304,6 +306,7 @@ export async function runDeterministicOracle(params: OracleCheckParams): Promise
     });
 
   if (typeof adapter.observe === 'function' && expectedState !== undefined) {
+    verified = true;
     try {
       const observedState = await adapter.observe(oracleCtx);
       if (adapter.compareState) {
@@ -344,6 +347,7 @@ export async function runDeterministicOracle(params: OracleCheckParams): Promise
   }
 
   if (typeof adapter.verify === 'function') {
+    verified = true;
     try {
       const verdict: unknown = await adapter.verify(oracleCtx);
       if (verdict !== undefined) {
@@ -399,6 +403,15 @@ export async function runDeterministicOracle(params: OracleCheckParams): Promise
     } catch (error) {
       return buildFailure(`Oracle verify failed: ${errorMessage(error)}`, undefined, []);
     }
+  }
+
+  if (!verified && requireOracle) {
+    const location = phase === 'init' ? 'init' : `step ${stepIndex}`;
+    return buildFailure(
+      `No deterministic oracle verified ${location}: step omits \`state\` and \`adapter.verify\` is not configured. Provide \`step.state\`, \`adapter.verify\`, or pass \`{ allowUnverified: true }\` / \`{ requireOracle: false }\` to opt out.`,
+      undefined,
+      [],
+    );
   }
 
   return undefined;

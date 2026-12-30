@@ -9,6 +9,7 @@ import {
   JevBrowser,
   SqliteTrajectoryStore,
   exportPlaywrightCode,
+  exportPlaywrightModule,
   diffSnapshots,
   renderRunReportHtml,
   writeRunReport,
@@ -69,9 +70,6 @@ function verifyGeneratedPlaywrightFiles(t, cases) {
   );
 }
 
-let browser;
-test.before(async () => { browser = await fixtureBrowser(); });
-test.after(async () => { await browser.close(); });
 
 test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fill, select, pointer, and static cases', t => {
   const base = {
@@ -170,6 +168,7 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
     {
       ...base,
       steps: [
+        { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input' } },
         { route: base.startRoute, kind: 'select', valueKey: 'plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
       ],
     },
@@ -177,7 +176,39 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
   );
   assert.doesNotMatch(stepsOnly, /import \{ test \}/);
   assert.doesNotMatch(stepsOnly, /const inputs:/);
+  assert.doesNotMatch(stepsOnly, /\breadValue\(/);
   assert.match(stepsOnly, /selectOption\(String\(inputs\["plan"\] \?\? ''\)\)/);
+
+  const wrappedSteps = [
+    "import { test } from '@playwright/test';",
+    '',
+    'test("steps format self-contained", async ({ page }) => {',
+    '  const inputs: Record<string, unknown> = { lesson: { date: "2026-12-30" }, plan: "pro" };',
+    ...stepsOnly.trimEnd().split('\n').map(line => `  ${line}`),
+    '});',
+    '',
+  ].join('\n');
+
+  const multiPointerModule = exportPlaywrightModule([
+    {
+      ...base,
+      key: 'ptr-key-111111111111',
+      instruction: 'First pointer flow',
+      steps: [
+        { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input' } },
+      ],
+    },
+    {
+      ...base,
+      key: 'ptr-key-222222222222',
+      instruction: 'Second pointer flow',
+      steps: [
+        { route: base.startRoute, kind: 'select', valueKey: '/account/plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      ],
+    },
+  ]);
+  assert.equal((multiPointerModule.match(/import \{ test \} from '@playwright\/test';/g) ?? []).length, 1);
+  assert.equal((multiPointerModule.match(/function readValue\(/g) ?? []).length, 1);
 
   verifyGeneratedPlaywrightFiles(t, [
     ['mixed-fill-static-select', mixedFillAndStaticSelect],
@@ -187,7 +218,51 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
     ['static-select-only', staticSelectOnly],
     ['missing-locator-parameterized', missingLocatorParameterized],
     ['custom-values-var', customValuesVar],
+    ['steps-format-nested-and-flat', wrappedSteps],
+    ['multi-pointer-module', multiPointerModule],
   ]);
+
+  const stepsRuntimeDir = mkdtempSync(join(tmpdir(), 'jev-steps-rt-'));
+  t.after(() => rmSync(stepsRuntimeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
+  const stepsRuntimeScript = join(stepsRuntimeDir, 'check-steps.ts');
+  const protoSteps = exportPlaywrightCode(
+    {
+      ...base,
+      steps: [
+        { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input' } },
+        { route: base.startRoute, kind: 'fill', valueKey: '/toString', locator: { frame: 0, role: 'textbox', name: 'Proto', tag: 'input' } },
+        { route: base.startRoute, kind: 'select', valueKey: 'plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      ],
+    },
+    { format: 'steps', valuesVar: 'inputs' },
+  );
+  writeFileSync(
+    stepsRuntimeScript,
+    [
+      "import assert from 'node:assert/strict';",
+      'const calls: Array<{ op: string; name: string; value: string }> = [];',
+      'const page = {',
+      '  getByRole(_role: string, opts: { name: string }) {',
+      '    return {',
+      '      fill: async (value: string) => { calls.push({ op: "fill", name: opts.name, value }); },',
+      '      selectOption: async (value: string) => { calls.push({ op: "selectOption", name: opts.name, value }); },',
+      '    };',
+      '  },',
+      '};',
+      'const inputs: Record<string, unknown> = { lesson: { date: "2026-12-30" }, plan: "pro" };',
+      'async function run() {',
+      ...protoSteps.trimEnd().split('\n').map(line => `  ${line}`),
+      '}',
+      'await run();',
+      'assert.deepEqual(calls, [',
+      '  { op: "fill", name: "Lesson date", value: "2026-12-30" },',
+      '  { op: "fill", name: "Proto", value: "" },',
+      '  { op: "selectOption", name: "Plan", value: "pro" },',
+      ']);',
+    ].join('\n'),
+    'utf8',
+  );
+  execFileSync(process.execPath, [stepsRuntimeScript], { encoding: 'utf8' });
 
   // Verify emitted pointer helper runtime behavior without null dereferences or prototype leaks.
   const helperMatch = escapedPointerAndFlatFill.match(/function readValue\([\s\S]*?\n\}/);
@@ -249,7 +324,20 @@ test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and
   });
   assert.match(out, /Select billing tier/);
   assert.doesNotMatch(out, /Fill coupon code/);
-  verifyGeneratedPlaywrightFiles(t, [['cli-sqlite-single-key', out]]);
+
+  const allOut = execFileSync(process.execPath, ['dist/cli.js', 'export-playwright', dbPath], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  assert.match(allOut, /Select billing tier/);
+  assert.match(allOut, /Fill coupon code/);
+  assert.equal((allOut.match(/import \{ test \} from '@playwright\/test';/g) ?? []).length, 1);
+  assert.equal((allOut.match(/function readValue\(/g) ?? []).length, 1);
+
+  verifyGeneratedPlaywrightFiles(t, [
+    ['cli-sqlite-single-key', out],
+    ['cli-sqlite-all-keys', allOut],
+  ]);
 
   const missing = spawnSync(process.execPath, ['dist/cli.js', 'export-playwright', dbPath, 'missing-key'], {
     cwd: REPO_ROOT,
@@ -265,9 +353,10 @@ test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and
 });
 
 test('diffSnapshots and browser.snapshotDiff return only added/changed/removed elements and texts', async t => {
+  const browser = await fixtureBrowser();
   const page = await browser.newPage();
   const core = new JevBrowser({ page });
-  t.after(async () => { await core.close(); await page.close(); });
+  t.after(async () => { await core.close(); await page.close(); await browser.close(); });
 
   await page.setContent('<button id="a">Start</button><p id="msg">Idle</p>');
   const d1 = await core.snapshotDiff();
@@ -327,6 +416,41 @@ test('renderRunReportHtml and writeRunReport generate escaped self-contained HTM
   assert.match(html, /Zero-LLM Replay/);
   writeRunReport(fakeResult, outPath, meta);
   assert.equal(readFileSync(outPath, 'utf8'), html);
+
+  const parseHex = hex => {
+    const clean = hex.trim().replace(/^#/, '');
+    const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+    assert.match(full, /^[0-9a-fA-F]{6}$/, `Unexpected hex color: ${hex}`);
+    return [0, 2, 4].map(i => Number.parseInt(full.slice(i, i + 2), 16) / 255);
+  };
+  const relativeLuminance = hex => {
+    const [r, g, b] = parseHex(hex).map(c => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = relativeLuminance(fg);
+    const l2 = relativeLuminance(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const statusCases = [
+    { label: 'complete', result: { ...fakeResult, status: 'complete', replay: undefined } },
+    { label: 'healed-status', result: { ...fakeResult, status: 'healed', replay: undefined } },
+    { label: 'healed-verdict', result: { ...fakeResult, status: 'complete', replay: { ...fakeResult.replay, verdict: 'healed' } } },
+    { label: 'unverified', result: { ...fakeResult, status: 'unverified', replay: undefined } },
+    { label: 'failed', result: { ...fakeResult, status: 'failed', replay: undefined } },
+    { label: 'stopped', result: { ...fakeResult, status: 'stopped', replay: undefined } },
+  ];
+  for (const { label, result } of statusCases) {
+    const reportHtml = renderRunReportHtml(result, meta);
+    const badgeRule = reportHtml.match(/\.badge\s*\{[^}]*\}/);
+    assert.ok(badgeRule, `${label}: expected .badge CSS rule`);
+    const fgMatch = badgeRule[0].match(/color:\s*(#[0-9a-fA-F]{3,6})/);
+    const bgMatch = badgeRule[0].match(/background:\s*(#[0-9a-fA-F]{3,6})/);
+    assert.ok(fgMatch && bgMatch, `${label}: expected hex color and background on .badge`);
+    const ratio = contrastRatio(fgMatch[1], bgMatch[1]);
+    assert.ok(ratio >= 4.5, `${label}: badge contrast ${ratio.toFixed(3)}:1 (${fgMatch[1]} on ${bgMatch[1]}) must be >= 4.5:1`);
+  }
 });
 
 test('CLI `skills get` prints the bundled SKILL.md directly from the package', () => {

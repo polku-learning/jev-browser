@@ -226,6 +226,63 @@ describe('Deterministic trace, compact, and URL property-based rails (PBT)', () 
     assert.equal(conflictingOpts.ok, false);
     assert.equal(conflictingOpts.failure.phase, 'oracle');
 
+    const omittedStateTrace = { init: { count: 0 }, steps: [{ action: 'increment', kind: 'action' }] };
+    let observeCalls = 0;
+    const omittedStateObserveOnly = await replayTrace(omittedStateTrace, {
+      browser: stubBrowser,
+      actions: { increment: () => {} },
+      observe: () => {
+        observeCalls += 1;
+        return { count: 0 };
+      },
+    });
+    assert.equal(observeCalls, 1);
+    assert.equal(omittedStateObserveOnly.ok, false);
+    assert.equal(omittedStateObserveOnly.failure.phase, 'oracle');
+    assert.equal(omittedStateObserveOnly.failure.stepIndex, 0);
+    assert.equal(omittedStateObserveOnly.failure.action, 'increment');
+
+    const omittedStateVerifyOnly = await replayTrace(omittedStateTrace, {
+      browser: stubBrowser,
+      actions: { increment: () => {} },
+      verify: () => ({ ok: true }),
+    });
+    assert.equal(omittedStateVerifyOnly.ok, true);
+
+    const omittedStateAllowUnverified = await replayTrace(
+      omittedStateTrace,
+      {
+        browser: stubBrowser,
+        actions: { increment: () => {} },
+        observe: () => ({ count: 0 }),
+      },
+      { allowUnverified: true },
+    );
+    assert.equal(omittedStateAllowUnverified.ok, true);
+
+    const omittedStateOptOut = await replayTrace(
+      omittedStateTrace,
+      {
+        browser: stubBrowser,
+        actions: { increment: () => {} },
+        observe: () => ({ count: 0 }),
+      },
+      { requireOracle: false },
+    );
+    assert.equal(omittedStateOptOut.ok, true);
+
+    const omittedStateConflicting = await replayTrace(
+      omittedStateTrace,
+      {
+        browser: stubBrowser,
+        actions: { increment: () => {} },
+        observe: () => ({ count: 0 }),
+      },
+      { allowUnverified: true, requireOracle: true },
+    );
+    assert.equal(omittedStateConflicting.ok, false);
+    assert.equal(omittedStateConflicting.failure.phase, 'oracle');
+
     // 2. Malformed verify verdicts fail closed in the oracle phase
     const badVerdicts = [
       false,
