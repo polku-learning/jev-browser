@@ -263,7 +263,7 @@ export JEV_OPENAI_API_KEY=...
 export JEV_OPENAI_MODEL=deepseek-chat
 ```
 
-`OpenAIDecisionEngine` は候補ごとの `effect_*` 質問を 1 問（`action_effect`）へ自動圧縮し、重複する `state.actions` も除去して入出力トークンを抑えます。`extraBody`（例: `{ thinking: { type: 'disabled' } }`）や `response_format` の HTTP 400 自動フォールバックにも対応します。
+`OpenAIDecisionEngine` はランナーが生成した候補ごとの `effect_*` 質問を 1 問（`action_effect`）へ自動圧縮し、ランナー内で重複する `state.actions` も除去して入出力トークンを抑えます。呼び出し元が渡す任意の状態・判定基準は変更しません。`extraBody`（例: `{ thinking: { type: 'disabled' } }`）や `response_format` の HTTP 400 自動フォールバックにも対応します。
 
 ### セマンティック軌道リプレイ & 正規化キャッシュ（SQLite WAL / JSON）
 

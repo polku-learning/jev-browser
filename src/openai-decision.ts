@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions, type PreparedDecisionRequest } from './decision.js';
+import { actionEffectOwner, JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions, type PreparedDecisionRequest } from './decision.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export interface OpenAIDecisionOptions {
@@ -59,19 +59,12 @@ function collapseEffectQuestions(request: DecisionRequest): {
     compactQuestions[id] = q;
     if (id === 'action') compactQuestions[ACTION_EFFECT_KEY] = actionEffectQuestion;
   }
-  // `state.actions` duplicates `questions.action.criteria` solely for fanned-out `effect_*` questions.
-  // Once collapsed into `action_effect`, stripping `state.actions` saves ~25-40% input tokens with zero info loss.
+  // Only the runner's owned description duplicates the action criteria.
+  // Raw caller requests never enter this projection.
   let compactState = request.state;
   if (compactState && typeof compactState === 'object' && !Array.isArray(compactState)) {
-    const actions = compactState.actions;
-    const criteria = request.questions.action!.criteria;
-    if (actions && typeof actions === 'object' && !Array.isArray(actions)) {
-      const entries = Object.entries(actions);
-      if (entries.length && entries.every(([key, action]) => Object.hasOwn(criteria, key) && JSON.stringify(action) === JSON.stringify(criteria[key]))) {
-        const { actions: _dropped, ...restState } = compactState;
-        compactState = restState;
-      }
-    }
+    const { actions: _dropped, ...restState } = compactState;
+    compactState = restState;
   }
   return { compact: { state: compactState, questions: compactQuestions }, effectKeys };
 }
@@ -206,7 +199,9 @@ export class OpenAIDecisionEngine implements DecisionEngine {
 
   prepareRequest(request: DecisionRequest): PreparedDecisionRequest {
     const wired = wireDecisionRequest(request);
-    const { compact, effectKeys } = collapseEffectQuestions(wired);
+    const { compact, effectKeys } = request[actionEffectOwner]
+      ? collapseEffectQuestions(wired)
+      : { compact: wired, effectKeys: [] };
     return {
       request: compact,
       finalize: result => ({

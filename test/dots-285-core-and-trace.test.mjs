@@ -75,9 +75,15 @@ test('#277: coincidentally DOM-shaped caller JSON and ordinary false/empty value
   const questions = { action: { type: 'choice', criteria }, effect_a1: effect, effect_a2: effect };
   const nonduplicate = openai.prepareRequest({ state: ordinary.state, questions }).request;
   assert.deepEqual(nonduplicate.state, ordinary.state);
-  const duplicate = openai.prepareRequest({ state: { ...ordinary.state, actions: { a1: criteria.a1, a2: criteria.a2 } }, questions }).request;
-  assert.deepEqual(duplicate.state, { context: caller, simple: { frame: 0 } });
-  assert.deepEqual(Object.keys(duplicate.questions), ['action', 'action_effect']);
+  for (const actions of [
+    { a1: criteria.a1 },
+    { a1: criteria.a1, a2: criteria.a2 },
+    { ...criteria },
+    { a1: { ...criteria.a1, enabled: false } },
+  ]) {
+    const raw = { state: { ...ordinary.state, actions }, questions: { ...questions, effect_a2: { type: 'choice', instructions: 'Only classify the alternate', criteria: { yes: 'yes', no: 'no' } } } };
+    assert.deepEqual(openai.prepareRequest(raw).request, raw, 'caller state and criteria are opaque, even when actions coincide with offered choices');
+  }
   assert.equal(caller.frame, 0);
 });
 

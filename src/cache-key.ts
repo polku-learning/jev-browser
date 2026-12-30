@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type PreparedDecisionRequest } from './decision.js';
+import { actionEffectOwner, wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type PreparedDecisionRequest } from './decision.js';
 import { redactString } from './redact.js';
 
 export interface CacheNormalizer {
@@ -161,7 +161,10 @@ export class CachedDecisionEngine implements DecisionEngine {
     if (isSemanticVerificationRequest(request)) {
       return this.inner.decide(request, options);
     }
-    const key = normalizedCacheKey(wireDecisionRequest(request), this.normalizeOptions);
+    const key = normalizedCacheKey({
+      request: wireDecisionRequest(request),
+      runnerActionEffects: request[actionEffectOwner] === true,
+    }, this.normalizeOptions);
     const cached = await this.store.get(key);
     if (cached && cachedResultFits(cached, request)) {
       this.stats.hits++;

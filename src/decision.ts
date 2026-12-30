@@ -15,9 +15,12 @@ export interface DecisionUsage {
   output_tokens: number;
 }
 
+/** Internal runner ownership, never inferred from or serialized into caller JSON. */
+export const actionEffectOwner = Symbol('runner-action-effect');
 export interface DecisionRequest {
   state: DecisionState;
   questions: Record<string, DecisionChoiceQuestion>;
+  [actionEffectOwner]?: true;
 }
 export interface DecisionResult {
   answers: Record<string, { choice: string; confidence: number }>;

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { applyCombobox } from './widgets.js';
 import {resolveInputSelections,selectionTarget} from './selection.js';
 import type { Page } from 'playwright-core';
-import type { DecisionEngine, DecisionRequest, DecisionResult } from './decision.js';
+import { actionEffectOwner, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
 import { BrowserError } from './errors.js';
 import { actionCandidates, actionDescription, modelElementId, inputBindings, resolveSelectChoice } from './actions.js';
 import { decideFrontier, type DecisionUsage } from './frontier.js';
@@ -83,6 +83,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
   };
   async function decide(request: DecisionRequest, disclosed?: Record<string,string|string[]>): Promise<DecisionResult> {
     const filtered = filter(request) as DecisionRequest;
+    if (request[actionEffectOwner]) filtered[actionEffectOwner] = true;
     // Only the explicit selection comparison receives its opted-in literal values.
     if(disclosed)filtered.state={...(filtered.state as Record<string,never>),suppliedSelections:structuredClone(disclosed)};
     const { signal } = host.operation(); signal.throwIfAborted();

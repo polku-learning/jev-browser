@@ -1,6 +1,6 @@
 import { actionDescription, modelDialog, modelElement, modelElementId, modelFrame, modelTexts } from '../actions.js';
 import { inputMetadata, type InputBinding } from '../bindings.js';
-import type { DecisionJson, DecisionRequest } from '../decision.js';
+import { actionEffectOwner, type DecisionJson, type DecisionRequest } from '../decision.js';
 import type { Captured, RegionIndex } from '../observation.js';
 import type { ActResult, GoalCheckpoint, GroundedAction } from '../types.js';
 
@@ -154,6 +154,7 @@ export function buildActionDecisionRequest(params: ActionDecisionPromptInput): D
   }
 
   return {
+    [actionEffectOwner]: true,
     state: encodeState({
       task: instruction,
       phase,
