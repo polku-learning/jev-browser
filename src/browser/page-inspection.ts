@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Frame, Page } from 'playwright-core';
-import type { DomRuntimeHandle } from '../dom-runtime.js';
+import { withDomRuntime, type DomRuntimeHandle } from '../dom-runtime.js';
 import type { FrameActiveElement } from '../dom-inspect.js';
 import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
@@ -315,8 +315,10 @@ export async function runPerfAuditOp(
   );
 }
 
-async function collectDomDiagnostics(page: Page) {
-  const pageFrames = page.frames();
+async function collectDomDiagnostics(page: Page, capture?: Captured) {
+  const scopedFrames = capture && new Map([...capture.frames.values()].filter(frame => frame.roots?.length).map(frame => [frame.frame, frame]));
+  const pageFrames = scopedFrames ? [...scopedFrames.keys()] : page.frames();
+  if (capture && (capture.page !== page || capture.rawURL !== page.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
   const mainFrame = page.mainFrame();
   let readyState = 'complete';
   let forms = 0;
@@ -332,7 +334,13 @@ async function collectDomDiagnostics(page: Page) {
   let fallbackChildActive: FrameActiveElement | null = null;
 
   for (const frame of pageFrames) {
-    const stats = (await runJevDomInFrame(page, frame, runtime => runtime.diagnoseFrame()))?.value;
+    const scoped = scopedFrames?.get(frame);
+    if (scoped && (frame.isDetached() || scoped.rawURL !== frame.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope frame changed. Observe again.', { retryable: true });
+    const roots = scoped?.roots;
+    const stats = roots
+      ? await withDomRuntime(frame, dom => dom.evaluate((runtime, roots) => roots.every(root => root.isConnected) ? runtime.diagnoseFrame(roots) : null, roots))
+      : (await runJevDomInFrame(page, frame, runtime => runtime.diagnoseFrame()))?.value;
+    if (stats === null) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope roots changed. Observe again.', { retryable: true });
     if (!stats) continue;
     if (frame === mainFrame) {
       readyState = stats.readyState;
@@ -356,7 +364,7 @@ async function collectDomDiagnostics(page: Page) {
   }
 
   const activeElement =
-    mainActive?.tag === 'iframe' ? (focusedChildActive ?? fallbackChildActive ?? mainActive) : mainActive;
+    capture && focusedChildActive ? focusedChildActive : mainActive?.tag === 'iframe' ? (focusedChildActive ?? fallbackChildActive ?? mainActive) : mainActive;
 
   return {
     frames: pageFrames.length,
@@ -377,6 +385,7 @@ export async function buildDiagnoseResult(
   host: {
     page: () => Page;
     snapshot: (options: OperationOptions) => Promise<Snapshot>;
+    snapshotCapture: () => Captured | undefined;
     exclusive: <T>(options: OperationOptions, fn: () => Promise<T>, command?: string) => Promise<T>;
     native: (command: NativeCommand, options: OperationOptions) => Promise<Record<string, unknown>>;
   },
@@ -384,7 +393,14 @@ export async function buildDiagnoseResult(
 ): Promise<DiagnoseResult> {
   const started = performance.now();
   const snap = await host.snapshot(options);
-  const domInfo = await host.exclusive(options, () => collectDomDiagnostics(host.page()), 'diagnose');
+  const scoped = options.scope !== undefined;
+  const { domInfo, scopedInfo } = await host.exclusive(options, async () => {
+    const capture = scoped ? host.snapshotCapture() : undefined;
+    if (scoped && capture?.data.id !== snap.id) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
+    const domInfo = await collectDomDiagnostics(host.page());
+    const scopedInfo = capture ? await collectDomDiagnostics(host.page(), capture) : domInfo;
+    return { domInfo, scopedInfo };
+  }, 'diagnose');
   const consoleRes = await host.native({ command: 'console_messages', level: 'warning' }, options);
   const messages = (consoleRes.messages as Array<{ type?: string }> | undefined) ?? [];
   const consoleErrors = messages.filter(m => m.type === 'error').slice(-20);
@@ -392,15 +408,6 @@ export async function buildDiagnoseResult(
   const netRes = await host.native({ command: 'network_requests' }, options);
   const requests = (netRes.requests as Array<{ status?: number; failure?: string }> | undefined) ?? [];
   const failedRequests = requests.filter(r => (typeof r.status === 'number' && r.status >= 400) || Boolean(r.failure)).slice(-20);
-  const scoped = options.scope !== undefined;
-  const scopedCounts = scoped ? {
-    forms: new Set(snap.elements.map(e => e.formId).filter((id): id is string => Boolean(id))).size,
-    inputs: snap.elements.filter(e => e.tag === 'input' || e.tag === 'textarea' || e.tag === 'select').length,
-    buttons: snap.elements.filter(e => e.role === 'button').length,
-    links: snap.elements.filter(e => e.role === 'link').length,
-    iframes: snap.elements.filter(e => e.tag === 'iframe').length,
-    dialogs: snap.elements.filter(e => e.role === 'dialog' || e.role === 'alertdialog').length,
-  } : null;
   return {
     url: snap.url,
     title: snap.title,
@@ -408,18 +415,18 @@ export async function buildDiagnoseResult(
     counts: {
       elements: snap.elements.length,
       texts: snap.texts.length,
-      frames: domInfo.frames,
-      forms: scopedCounts?.forms ?? domInfo.forms,
-      inputs: scopedCounts?.inputs ?? domInfo.inputs,
-      buttons: scopedCounts?.buttons ?? domInfo.buttons,
-      links: scopedCounts?.links ?? domInfo.links,
-      iframes: scopedCounts?.iframes ?? domInfo.iframes,
-      dialogs: scopedCounts?.dialogs ?? domInfo.dialogs,
+      frames: scopedInfo.frames,
+      forms: scopedInfo.forms,
+      inputs: scopedInfo.inputs,
+      buttons: scopedInfo.buttons,
+      links: scopedInfo.links,
+      iframes: scopedInfo.iframes,
+      dialogs: scopedInfo.dialogs,
     },
-    modals: scoped ? snap.elements.filter(e => e.role === 'dialog' || e.role === 'alertdialog').map(e => e.name).filter(Boolean).slice(0, 5) : domInfo.modals,
-    headings: scoped ? snap.texts.filter(t => t.role === 'heading').map(t => t.text).slice(0, 10) : domInfo.headings,
-    activeElement: scoped ? null : domInfo.activeElement,
-    ...(scoped ? { pageWide: { counts: { forms: domInfo.forms, inputs: domInfo.inputs, buttons: domInfo.buttons, links: domInfo.links, iframes: domInfo.iframes, dialogs: domInfo.dialogs }, modals: domInfo.modals, headings: domInfo.headings, activeElement: domInfo.activeElement } } : {}),
+    modals: scopedInfo.modals,
+    headings: scopedInfo.headings,
+    activeElement: scopedInfo.activeElement,
+    ...(scoped ? { pageWide: { counts: { frames: domInfo.frames, forms: domInfo.forms, inputs: domInfo.inputs, buttons: domInfo.buttons, links: domInfo.links, iframes: domInfo.iframes, dialogs: domInfo.dialogs }, modals: domInfo.modals, headings: domInfo.headings, activeElement: domInfo.activeElement } } : {}),
     consoleErrors,
     consoleWarnings,
     failedRequests,

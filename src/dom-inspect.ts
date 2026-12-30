@@ -206,7 +206,7 @@ export function readFrameContent(): FrameContentResult {
   };
 }
 
-export function diagnoseFrame(): FrameDiagnosticsResult {
+export function diagnoseFrame(scopedRoots?: Element[]): FrameDiagnosticsResult {
   let forms = 0;
   let inputs = 0;
   let buttons = 0;
@@ -217,45 +217,46 @@ export function diagnoseFrame(): FrameDiagnosticsResult {
   const headings: string[] = [];
   const visited = new Set<Element>();
 
-  const walkElements = (node: ParentNode): void => {
-    for (const child of Array.from(node.children)) {
-      if (visited.has(child)) continue;
-      visited.add(child);
-      if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE' || child.tagName === 'NOSCRIPT' || child.tagName === 'TEMPLATE') {
-        continue;
+  const walkElement = (child: Element): void => {
+    if (visited.has(child)) return;
+    visited.add(child);
+    if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE' || child.tagName === 'NOSCRIPT' || child.tagName === 'TEMPLATE') return;
+    if (child.tagName === 'FORM') forms++;
+    if (child.matches('input, textarea, select')) inputs++;
+    if (child.matches('button, [role=button], input[type=submit], input[type=button]')) buttons++;
+    if (child.matches('a[href]')) links++;
+    if (child.tagName === 'IFRAME') iframes++;
+    if (
+      child.matches('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]') &&
+      !isHiddenInComposedAncestry(child)
+    ) {
+      dialogs++;
+      if (modals.length < 5) {
+        const label = normalizeText(child.getAttribute('aria-label') || composedText(child) || child.textContent).slice(0, 140);
+        if (label) modals.push(label);
       }
-      if (child.tagName === 'FORM') forms++;
-      if (child.matches('input, textarea, select')) inputs++;
-      if (child.matches('button, [role=button], input[type=submit], input[type=button]')) buttons++;
-      if (child.matches('a[href]')) links++;
-      if (child.tagName === 'IFRAME') iframes++;
-      if (
-        child.matches('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]') &&
-        !isHiddenInComposedAncestry(child)
-      ) {
-        dialogs++;
-        if (modals.length < 5) {
-          const label = normalizeText(child.getAttribute('aria-label') || composedText(child) || child.textContent).slice(0, 140);
-          if (label) modals.push(label);
-        }
-      }
-      if (headings.length < 10 && TOP_HEADING_TAG_RE.test(child.tagName) && !isHiddenInComposedAncestry(child)) {
-        const headingText = composedText(child);
-        if (headingText) headings.push(headingText);
-      }
-      if (child.shadowRoot) walkElements(child.shadowRoot);
-      walkElements(child);
     }
+    if (headings.length < 10 && TOP_HEADING_TAG_RE.test(child.tagName) && !isHiddenInComposedAncestry(child)) {
+      const headingText = composedText(child);
+      if (headingText) headings.push(headingText);
+    }
+    if (child.shadowRoot) walkElements(child.shadowRoot);
+    walkElements(child);
+  };
+  const walkElements = (node: ParentNode): void => {
+    for (const child of Array.from(node.children)) walkElement(child);
   };
 
-  if (document.documentElement) walkElements(document.documentElement);
+  if (scopedRoots !== undefined) {
+    for (const root of scopedRoots) walkElement(root);
+  } else if (document.documentElement) walkElements(document.documentElement);
 
   let ae: Element | null = document.activeElement;
   while (ae?.shadowRoot?.activeElement) {
     ae = ae.shadowRoot.activeElement;
   }
   const activeElement: FrameActiveElement | null =
-    ae && ae !== document.body && ae !== document.documentElement
+    ae && ae !== document.body && ae !== document.documentElement && (scopedRoots === undefined || visited.has(ae))
       ? {
           tag: ae.tagName.toLowerCase(),
           id: ae.id || '',
