@@ -31,26 +31,46 @@ interface Start { name: string; directory: string; options: BrowserLaunchOptions
 process.once('message', async (input: Start) => {
   let core: JevBrowser | undefined, server: Server | undefined, idle: NodeJS.Timeout | undefined;
   let closing: Promise<void> | undefined;
+  let closeError: unknown;
+  let coreClosed = false;
+  const closeCallbacks: ((error?: unknown) => Promise<void>)[] = [];
   let shutdownRequested = false;
   const token = randomBytes(32).toString('hex');
-  const close = (onCoreClosed?: (error?: unknown) => Promise<void>) => closing ??= (async () => {
-    clearTimeout(idle);
-    process.off('message', onMessage);
-    let closeError: unknown;
-    try {
-      await core?.close();
-    } catch (error) {
-      closeError = error;
+  const close = (onCoreClosed?: (error?: unknown) => Promise<void>) => {
+    if (closing) {
+      if (onCoreClosed) {
+        if (coreClosed) void Promise.resolve(onCoreClosed(closeError)).catch(() => {});
+        else closeCallbacks.push(onCoreClosed);
+      }
+      return closing;
     }
-    if (onCoreClosed) await onCoreClosed(closeError);
-    if (server) { server.close(); server.closeIdleConnections(); }
-    await rm(input.directory, RM_OPTIONS);
-    if (process.connected) process.disconnect();
-    if (closeError && !onCoreClosed) throw closeError;
-  })();
+    if (onCoreClosed) closeCallbacks.push(onCoreClosed);
+    closing = (async () => {
+      clearTimeout(idle);
+      process.off('message', onMessage);
+      try {
+        await core?.close();
+      } catch (error) {
+        closeError = error;
+      }
+      coreClosed = true;
+      const callbacks = closeCallbacks.splice(0);
+      for (const cb of callbacks) await Promise.resolve(cb(closeError)).catch(() => {});
+      if (server) { server.close(); server.closeIdleConnections(); }
+      await rm(input.directory, RM_OPTIONS);
+      if (process.connected) process.disconnect();
+      if (closeError && callbacks.length === 0) throw closeError;
+    })();
+    return closing;
+  };
+  let inflight = 0;
+  const pause = () => {
+    clearTimeout(idle);
+    idle = undefined;
+  };
   const touch = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => { void close(); }, input.idleTimeoutMs);
+    if (inflight === 0) idle = setTimeout(() => { void close(); }, input.idleTimeoutMs);
   };
   const requestShutdown = () => {
     shutdownRequested = true;
@@ -83,6 +103,8 @@ process.once('message', async (input: Start) => {
       const abort = new AbortController();
       const disconnected = () => { if (!res.writableEnded) abort.abort(); };
       res.once('close', disconnected);
+      inflight++;
+      pause();
       try {
         const chunks: Buffer[] = []; let bytes = 0;
         for await (const chunk of req as AsyncIterable<Buffer>) {
@@ -93,7 +115,7 @@ process.once('message', async (input: Start) => {
         let data: unknown;
         // Decode once: a multibyte UTF-8 character can span chunk boundaries.
         try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new BrowserError('INVALID_ARGUMENT', 'Session commands must be valid JSON.'); }
-        touch();
+        pause();
         if (typeof data === 'object' && data !== null && 'command' in data && data.command === 'health') {
           respond(200, { ok: true, result: { session: input.name, status: 'open', screenOnly: core!.screenOnly, capabilities: input.capabilities } }); return;
         }
@@ -113,7 +135,7 @@ process.once('message', async (input: Start) => {
         if (!res.destroyed) respond(200, { ok: true, result });
       } catch (error) {
         if (!res.destroyed) respond(400, { ok: false, error: publicError(error) });
-      } finally { res.off('close', disconnected); if (!closing) touch(); }
+      } finally { inflight--; res.off('close', disconnected); if (!closing) touch(); }
     });
     server.requestTimeout = 300_000; server.headersTimeout = 15_000;
     await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(0, '127.0.0.1', resolve); });

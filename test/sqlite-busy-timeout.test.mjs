@@ -11,8 +11,8 @@ test('concurrent cross-process SQLite opens succeed without SQLITE_BUSY', async 
   let cache;
   let traj;
   t.after(async () => {
-    await Promise.all([cache?.close(), traj?.close()]);
-    rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+    await Promise.allSettled([cache?.close(), traj?.close()]);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const dbPath = join(dir, 'concurrent.sqlite');
   const distIndex = new URL('../dist/index.js', import.meta.url).href;
@@ -51,4 +51,31 @@ test('concurrent cross-process SQLite opens succeed without SQLITE_BUSY', async 
   traj = new SqliteTrajectoryStore(dbPath);
   assert.equal(await cache.count(), 6);
   assert.equal(await traj.count(), 6);
+});
+
+test('transient SQLite init failure is not cached and leaves no open handle', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-sqlite-init-'));
+  const { mkdirSync } = await import('node:fs');
+  // Force an init failure by creating a directory at the DB file location itself.
+  const dbPath = join(dir, 'blocked.sqlite');
+  mkdirSync(dbPath, { recursive: true }); // DatabaseSync cannot open a directory as a DB file -> init fails
+
+  const cache = new SqliteDecisionCache(dbPath);
+  const traj = new SqliteTrajectoryStore(dbPath);
+  t.after(async () => {
+    await Promise.allSettled([cache.close(), traj.close()]);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  await assert.rejects(() => cache.set('k', { answers: { a: { choice: 'x', confidence: 1 } }, model: 'm' }));
+  await assert.rejects(() => traj.set('t', { version: 1, key: 't', instruction: 'i', startRoute: 'http://localhost/', steps: [], recordedAt: '2026-12-01T00:00:00Z' }));
+
+  // Repair the path: remove the blocking directory so the next attempt can create a real DB file.
+  rmSync(dbPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+
+  await cache.set('k', { answers: { a: { choice: 'x', confidence: 1 } }, model: 'm' });
+  await traj.set('t', { version: 1, key: 't', instruction: 'i', startRoute: 'http://localhost/', steps: [], recordedAt: '2026-12-01T00:00:00Z' });
+
+  assert.deepEqual((await cache.get('k'))?.answers?.a?.choice, 'x');
+  assert.equal((await traj.get('t'))?.instruction, 'i');
 });

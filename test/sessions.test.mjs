@@ -127,6 +127,28 @@ test('closing a session drops keep-alive connections and exits the worker prompt
   await assert.rejects(lstat(dir), { code: 'ENOENT' });
 });
 
+test('idle timeout does not close a session while a command is still executing', async t => {
+  const previousDir = process.env.JEV_SESSION_DIR;
+  process.env.JEV_SESSION_DIR = join(cwd, 'sessions-idle-busy');
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.JEV_SESSION_DIR;
+    else process.env.JEV_SESSION_DIR = previousDir;
+  });
+  const local = await httpServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(`<h1>Pending</h1><script>setTimeout(()=>{document.querySelector('h1').textContent='Ready'},700)</script>`);
+  });
+  t.after(() => local.close());
+  const name = 'busy-' + randomUUID().slice(0, 8);
+  t.after(() => sendSession(name, { command: 'close' }).catch(() => {}));
+  await openSession(name, { headless: true }, local.url, 300);
+  const result = await sendSession(name, { command: 'wait_for', text: 'Ready' });
+  assert.equal(result.status, 'ready');
+  const snap = await sendSession(name, { command: 'snapshot' });
+  assert.ok(Array.isArray(snap.elements));
+  await sendSession(name, { command: 'close' });
+});
+
 test('startup failure and IPC shutdown clean up the worker process and session directory', async t => {
   const previousDir = process.env.JEV_SESSION_DIR;
   process.env.JEV_SESSION_DIR = join(cwd, 'sessions-startup-fail');
