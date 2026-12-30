@@ -10,6 +10,7 @@ import { createFaultScope } from './fault-scope.js';
 import {
   assertValidActorConfig,
   errorMessage,
+  isOracleRequired,
   makeFailure,
   resolveActionHandler,
   resolveBrowserForStep,
@@ -83,6 +84,7 @@ export async function replayTrace(
   const completedSteps: CompletedTraceStep[] = [];
   const faultScope = createFaultScope();
   const signal = options.signal;
+  const requireOracle = isOracleRequired(options);
 
   let primaryFailure: TraceReplayFailure | undefined;
   let cleanupCount = 0;
@@ -125,7 +127,7 @@ export async function replayTrace(
       if (!primaryFailure) {
         primaryFailure = await runDeterministicOracle({
           adapter, trace, phase: 'init', stepIndex: null, actor: adapter.defaultActor,
-          expectedState: trace.init, browser: initBrowser, actors: snapshotActors(adapter), completedSteps, signal,
+          expectedState: trace.init, browser: initBrowser, actors: snapshotActors(adapter), completedSteps, requireOracle, signal,
         });
       }
     }
@@ -220,7 +222,7 @@ export async function replayTrace(
 
         const oracleFailure = await runDeterministicOracle({
           adapter, trace, phase: 'step', stepIndex: i, step, actor,
-          expectedState: step.state, browser: stepBrowser, actors: snapshotActors(adapter), completedSteps, signal,
+          expectedState: step.state, browser: stepBrowser, actors: snapshotActors(adapter), completedSteps, requireOracle, signal,
         });
         if (oracleFailure) {
           primaryFailure = oracleFailure;

@@ -25,7 +25,7 @@ export { JsonFileDecisionCache, JsonFileTrajectoryStore } from './node-stores.js
 export { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 export { TieredDecisionEngine } from './tiered-decision.js';
 export type { TieredDecisionOptions, TieredDecisionStats } from './tiered-decision.js';
-export { exportPlaywrightCode } from './codegen.js';
+export { exportPlaywrightCode, exportPlaywrightModule } from './codegen.js';
 export type { PlaywrightCodegenOptions } from './codegen.js';
 export { diffSnapshots } from './snapshot-diff.js';
 export type { SnapshotDiff, ElementChange, ElementOptionSummary } from './snapshot-diff.js';
