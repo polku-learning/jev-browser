@@ -328,3 +328,130 @@ test('native wait_for resolves iframe text, textGone, and target with and withou
     { code: 'INVALID_ARGUMENT' },
   );
 });
+
+test('readPage prefers applicable visible main/role=main and avoids auxiliary landmark articles as fallback', async t => {
+  const routes = {
+    '/aside-article-before-main': `
+      <!doctype html><html><head><title>Aside Before Main</title></head><body>
+        <aside><article><p>Related event</p></article></aside>
+        <main><h1>Schedule</h1><p>June 2</p></main>
+      </body></html>
+    `,
+    '/header-article-before-main': `
+      <!doctype html><html><head><title>Header Before Main</title></head><body>
+        <header><article><p>Featured banner</p></article></header>
+        <main><h1>Schedule</h1><p>June 2</p></main>
+      </body></html>
+    `,
+    '/article-before-role-main': `
+      <!doctype html><html><head><title>Article Before Role Main</title></head><body>
+        <article><p>Earlier teaser card</p></article>
+        <div role="main"><h1>Primary View</h1><p>Main role content</p></div>
+      </body></html>
+    `,
+    '/auxiliary-articles-only': `
+      <!doctype html><html><head><title>Auxiliary Only</title></head><body>
+        <aside><article><p>Related event</p></article></aside>
+        <div role="complementary"><article><p>Complementary card</p></article></div>
+        <section><h1>Schedule</h1><p>June 2</p></section>
+      </body></html>
+    `,
+    '/auxiliary-before-body-article': `
+      <!doctype html><html><head><title>Body Article Fallback</title></head><body>
+        <nav><article><p>Nav card</p></article></nav>
+        <article><h1>Body Story</h1><p>Standalone body article</p></article>
+        <footer><article><p>Footer card</p></article></footer>
+      </body></html>
+    `,
+    '/body-article-only': `
+      <!doctype html><html><head><title>Body Article Only</title></head><body>
+        <header>Site Masthead</header>
+        <article><h1>Only Article</h1><p>Body article content</p></article>
+        <footer>Site Footer</footer>
+      </body></html>
+    `,
+    '/hidden-main-before-visible-main': `
+      <!doctype html><html><head><title>Hidden Main</title></head><body>
+        <main hidden><h1>Stale Hidden Main</h1><p>Old route</p></main>
+        <div style="display:none"><main><h1>Ancestor Hidden Main</h1><p>Hidden ancestor</p></main></div>
+        <main style="opacity:0"><h1>Transparent Main</h1><p>Invisible</p></main>
+        <main style="visibility:hidden"><h1>Visibility Hidden Main</h1><p>Not shown</p></main>
+        <main aria-hidden="true"><h1>Aria Hidden Main</h1><p>Decorative</p></main>
+        <main inert><h1>Inert Main</h1><p>Background</p></main>
+        <div role="main"><h1>Active Main</h1><p>Current route</p></div>
+      </body></html>
+    `,
+    '/hidden-main-fallback-to-body-article': `
+      <!doctype html><html><head><title>Hidden Main Fallback</title></head><body>
+        <aside><article><p>Sidebar promo</p></article></aside>
+        <main style="display:none"><h1>Hidden Main</h1><p>Must skip</p></main>
+        <article><h1>Visible Article</h1><p>Fallback content</p></article>
+      </body></html>
+    `,
+  };
+
+  const server = await httpServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(routes[req.url] ?? '<!doctype html><html><body>Not found</body></html>');
+  });
+  t.after(() => server.close());
+
+  const { core } = await setupBrowser(t);
+
+  await core.goto(`${server.url}/aside-article-before-main`);
+  const asideBeforeMain = await core.readPage();
+  assert.match(asideBeforeMain.text, /# Schedule/);
+  assert.match(asideBeforeMain.text, /June 2/);
+  assert.ok(!asideBeforeMain.text.includes('Related event'));
+
+  await core.goto(`${server.url}/header-article-before-main`);
+  const headerBeforeMain = await core.readPage();
+  assert.match(headerBeforeMain.text, /# Schedule/);
+  assert.match(headerBeforeMain.text, /June 2/);
+  assert.ok(!headerBeforeMain.text.includes('Featured banner'));
+
+  await core.goto(`${server.url}/article-before-role-main`);
+  const articleBeforeRoleMain = await core.readPage();
+  assert.match(articleBeforeRoleMain.text, /# Primary View/);
+  assert.match(articleBeforeRoleMain.text, /Main role content/);
+  assert.ok(!articleBeforeRoleMain.text.includes('Earlier teaser card'));
+
+  await core.goto(`${server.url}/auxiliary-articles-only`);
+  const auxiliaryOnly = await core.readPage();
+  assert.match(auxiliaryOnly.text, /# Schedule/);
+  assert.match(auxiliaryOnly.text, /June 2/);
+  assert.ok(!auxiliaryOnly.text.includes('Related event'));
+  assert.ok(!auxiliaryOnly.text.includes('Complementary card'));
+
+  await core.goto(`${server.url}/auxiliary-before-body-article`);
+  const auxiliaryBeforeBodyArticle = await core.readPage();
+  assert.match(auxiliaryBeforeBodyArticle.text, /# Body Story/);
+  assert.match(auxiliaryBeforeBodyArticle.text, /Standalone body article/);
+  assert.ok(!auxiliaryBeforeBodyArticle.text.includes('Nav card'));
+  assert.ok(!auxiliaryBeforeBodyArticle.text.includes('Footer card'));
+
+  await core.goto(`${server.url}/body-article-only`);
+  const bodyArticleOnly = await core.readPage();
+  assert.match(bodyArticleOnly.text, /# Only Article/);
+  assert.match(bodyArticleOnly.text, /Body article content/);
+  assert.ok(!bodyArticleOnly.text.includes('Site Masthead'));
+  assert.ok(!bodyArticleOnly.text.includes('Site Footer'));
+
+  await core.goto(`${server.url}/hidden-main-before-visible-main`);
+  const hiddenMainBeforeVisible = await core.readPage();
+  assert.match(hiddenMainBeforeVisible.text, /# Active Main/);
+  assert.match(hiddenMainBeforeVisible.text, /Current route/);
+  assert.ok(!hiddenMainBeforeVisible.text.includes('Stale Hidden Main'));
+  assert.ok(!hiddenMainBeforeVisible.text.includes('Ancestor Hidden Main'));
+  assert.ok(!hiddenMainBeforeVisible.text.includes('Transparent Main'));
+  assert.ok(!hiddenMainBeforeVisible.text.includes('Visibility Hidden Main'));
+  assert.ok(!hiddenMainBeforeVisible.text.includes('Aria Hidden Main'));
+  assert.ok(!hiddenMainBeforeVisible.text.includes('Inert Main'));
+
+  await core.goto(`${server.url}/hidden-main-fallback-to-body-article`);
+  const hiddenMainFallback = await core.readPage();
+  assert.match(hiddenMainFallback.text, /# Visible Article/);
+  assert.match(hiddenMainFallback.text, /Fallback content/);
+  assert.ok(!hiddenMainFallback.text.includes('Sidebar promo'));
+  assert.ok(!hiddenMainFallback.text.includes('Hidden Main'));
+});

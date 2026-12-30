@@ -1,7 +1,16 @@
 // Pure browser composed-tree inspection helpers bundled into JevDOM. Zero Node APIs.
+import {
+  inert,
+  isAriaHidden,
+  isVisuallyHidden,
+  isVisuallyHiddenBox,
+  normalizeText,
+  parentAcrossShadow,
+} from './dom-visibility.js';
 
 const NON_CONTENT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'IFRAME']);
 const READ_SKIP_TAGS = new Set(['NAV', 'HEADER', 'FOOTER', 'ASIDE', ...NON_CONTENT_TAGS]);
+const AUXILIARY_LANDMARK_ROLES = new Set(['navigation', 'banner', 'contentinfo', 'complementary']);
 const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'TR', 'SECTION', 'ARTICLE', 'BR']);
 const HEADING_TAG_RE = /^H[1-6]$/;
 const TOP_HEADING_TAG_RE = /^H[1-3]$/;
@@ -33,36 +42,41 @@ export interface FrameDiagnosticsResult {
   activeElement: FrameActiveElement | null;
 }
 
-function normalizeText(text: string | null | undefined): string {
-  return (text ?? '').replace(/\s+/g, ' ').trim();
+function isAuxiliaryLandmark(el: Element): boolean {
+  if (READ_SKIP_TAGS.has(el.tagName)) return true;
+  const role = el.getAttribute('role')?.trim().toLowerCase();
+  return Boolean(role && AUXILIARY_LANDMARK_ROLES.has(role));
 }
 
-function isInert(el: Element): boolean {
-  if (el.closest('[inert]')) return true;
-  const root = el.getRootNode();
-  return root instanceof ShadowRoot && isInert(root.host);
+function isMainLandmark(el: Element): boolean {
+  if (el.tagName === 'MAIN') return true;
+  return el.getAttribute('role')?.trim().toLowerCase() === 'main';
 }
 
-function isHiddenElement(el: Element, checkOpacity = false): boolean {
-  if (el.hasAttribute('hidden') || isInert(el)) return true;
-  const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden') return true;
-  if (checkOpacity && style.opacity === '0') return true;
-  return false;
-}
-
-function isHiddenInComposedAncestry(el: Element, checkOpacity = false): boolean {
+function hasHiddenAttributeInAncestry(el: Element): boolean {
   let current: Element | null = el;
   while (current) {
-    if (isHiddenElement(current, checkOpacity)) return true;
-    if (current.parentElement) {
-      current = current.parentElement;
-    } else {
-      const root = current.getRootNode();
-      current = root instanceof ShadowRoot ? root.host : null;
-    }
+    if (current.hasAttribute('hidden')) return true;
+    current = parentAcrossShadow(current);
   }
   return false;
+}
+
+function isSubtreeHidden(el: Element, style: CSSStyleDeclaration): boolean {
+  return (
+    el.hasAttribute('hidden') ||
+    el.hasAttribute('inert') ||
+    el.getAttribute('aria-hidden') === 'true' ||
+    isVisuallyHiddenBox(el, style)
+  );
+}
+
+function isElementVisible(style: CSSStyleDeclaration): boolean {
+  return style.visibility !== 'hidden' && style.visibility !== 'collapse';
+}
+
+function isHiddenInComposedAncestry(el: Element): boolean {
+  return hasHiddenAttributeInAncestry(el) || inert(el) || isAriaHidden(el) || isVisuallyHidden(el);
 }
 
 function composedChildren(el: Element): Node[] {
@@ -76,22 +90,67 @@ function composedChildren(el: Element): Node[] {
   return Array.from(el.childNodes);
 }
 
+/**
+ * Select the primary reader root:
+ * 1. First applicable visible `main` / `[role=main]` (not hidden, not inside auxiliary landmarks)
+ * 2. Otherwise first applicable visible `article` outside auxiliary landmarks
+ * 3. Otherwise `document.body ?? document.documentElement`
+ */
+function selectReadRoot(): Element | null {
+  const startRoot = document.body ?? document.documentElement;
+  if (!startRoot) return null;
+
+  let mainCandidate: Element | null = null;
+  let articleCandidate: Element | null = null;
+  const visited = new Set<Element>();
+
+  const visit = (el: Element): void => {
+    if (mainCandidate || visited.has(el)) return;
+    visited.add(el);
+    if (el !== startRoot && isAuxiliaryLandmark(el)) return;
+    const style = window.getComputedStyle(el);
+    if (isSubtreeHidden(el, style)) return;
+    if (isElementVisible(style)) {
+      if (isMainLandmark(el)) {
+        mainCandidate = el;
+        return;
+      }
+      if (!articleCandidate && el.tagName === 'ARTICLE') {
+        articleCandidate = el;
+      }
+    }
+    for (const child of composedChildren(el)) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        visit(child as Element);
+        if (mainCandidate) return;
+      }
+    }
+  };
+
+  visit(startRoot);
+  return mainCandidate ?? articleCandidate ?? startRoot;
+}
+
 /** Extract visible text from an element across open ShadowRoot and <slot> projections. */
 function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TAGS): string {
   const parts: string[] = [];
   const visited = new Set<Node>();
-  const walk = (node: Node): void => {
+  const walk = (node: Node, parentVisible = true): void => {
     if (visited.has(node)) return;
     visited.add(node);
     if (node.nodeType === Node.TEXT_NODE) {
+      if (!parentVisible) return;
       const text = normalizeText(node.textContent);
       if (text) parts.push(text);
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as Element;
-    if (skipTags.has(el.tagName) || isHiddenElement(el)) return;
-    for (const child of composedChildren(el)) walk(child);
+    if (skipTags.has(el.tagName)) return;
+    const style = window.getComputedStyle(el);
+    if (isSubtreeHidden(el, style)) return;
+    const selfVisible = isElementVisible(style);
+    for (const child of composedChildren(el)) walk(child, selfVisible);
   };
   walk(root);
   return normalizeText(parts.join(' '));
@@ -107,8 +166,10 @@ export function readFrameContent(): FrameContentResult {
       visitedHeadings.add(node);
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const el = node as Element;
-      if (NON_CONTENT_TAGS.has(el.tagName) || isHiddenElement(el)) return;
-      if (TOP_HEADING_TAG_RE.test(el.tagName)) {
+      if (NON_CONTENT_TAGS.has(el.tagName)) return;
+      const style = window.getComputedStyle(el);
+      if (isSubtreeHidden(el, style)) return;
+      if (isElementVisible(style) && TOP_HEADING_TAG_RE.test(el.tagName)) {
         const headingText = composedText(el);
         if (headingText) headings.push(headingText);
         return;
@@ -118,29 +179,33 @@ export function readFrameContent(): FrameContentResult {
     walkHeadings(headingRoot);
   }
 
-  const root = document.querySelector('main, article, [role=main]') ?? document.body ?? document.documentElement;
+  const root = selectReadRoot();
   const parts: string[] = [];
   if (root) {
     const visited = new Set<Node>();
-    const walk = (node: Node): void => {
+    const walk = (node: Node, parentVisible = true): void => {
       if (visited.has(node)) return;
       visited.add(node);
       if (node.nodeType === Node.TEXT_NODE) {
+        if (!parentVisible) return;
         const text = normalizeText(node.textContent);
         if (text) parts.push(text);
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
       const el = node as Element;
-      if (READ_SKIP_TAGS.has(el.tagName) || isHiddenElement(el)) return;
-      if (HEADING_TAG_RE.test(el.tagName)) {
+      if (el !== root && isAuxiliaryLandmark(el)) return;
+      const style = window.getComputedStyle(el);
+      if (isSubtreeHidden(el, style)) return;
+      const selfVisible = isElementVisible(style);
+      if (selfVisible && HEADING_TAG_RE.test(el.tagName)) {
         const level = Number(el.tagName[1]);
         const headingText = composedText(el);
         if (headingText) parts.push(`\n${'#'.repeat(level)} ${headingText}\n`);
         return;
       }
-      for (const child of composedChildren(el)) walk(child);
-      if (BLOCK_TAGS.has(el.tagName)) parts.push('\n');
+      for (const child of composedChildren(el)) walk(child, selfVisible);
+      if (selfVisible && BLOCK_TAGS.has(el.tagName)) parts.push('\n');
     };
     walk(root);
   }
@@ -184,7 +249,7 @@ export function diagnoseFrame(): FrameDiagnosticsResult {
       if (child.tagName === 'IFRAME') iframes++;
       if (
         child.matches('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]') &&
-        !isHiddenInComposedAncestry(child, true)
+        !isHiddenInComposedAncestry(child)
       ) {
         dialogs++;
         if (modals.length < 5) {

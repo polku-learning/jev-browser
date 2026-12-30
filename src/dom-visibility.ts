@@ -12,14 +12,14 @@ export const normalizeText = (text: string | null | undefined): string => (text 
 const valueHost = (el: Element): boolean =>
   VALUE_HOST_TAGS.has(el.tagName) || (el instanceof HTMLElement && el.isContentEditable);
 
-function parentAcrossShadow(el: Element): Element | null {
+export function parentAcrossShadow(el: Element): Element | null {
   if (el.assignedSlot) return el.assignedSlot;
   if (el.parentElement) return el.parentElement;
   const root = el.getRootNode();
   return root instanceof ShadowRoot ? root.host : null;
 }
 
-function inert(el: Element): boolean {
+export function inert(el: Element): boolean {
   let cur: Element | null = el;
   while (cur) {
     if (cur.hasAttribute('inert')) return true;
@@ -28,7 +28,7 @@ function inert(el: Element): boolean {
   return false;
 }
 
-function isAriaHidden(el: Element): boolean {
+export function isAriaHidden(el: Element): boolean {
   let cur: Element | null = el;
   while (cur) {
     if (cur.getAttribute('aria-hidden') === 'true') return true;
@@ -151,7 +151,7 @@ function isZeroAreaClipPath(clipPath: string, rect: DOMRect): boolean {
   return false;
 }
 
-function isVisuallyHiddenBox(el: Element, style: CSSStyleDeclaration): boolean {
+export function isVisuallyHiddenBox(el: Element, style: CSSStyleDeclaration): boolean {
   if (style.display === 'none') return true;
   const opacity = Number.parseFloat(style.opacity);
   if (Number.isFinite(opacity) && opacity <= 0) return true;
@@ -179,7 +179,7 @@ function isVisuallyHiddenTree(el: Element): boolean {
   return false;
 }
 
-function isVisuallyHidden(el: Element): boolean {
+export function isVisuallyHidden(el: Element): boolean {
   const style = getComputedStyle(el);
   if (style.visibility === 'hidden' || style.visibility === 'collapse') return true;
   return isVisuallyHiddenTree(el);
