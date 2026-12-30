@@ -66,7 +66,6 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     const r = Number(m[1]) * scale, g = Number(m[2]) * scale, b = Number(m[3]) * scale;
     const rawAlpha = m[4];
     const alpha = rawAlpha === undefined ? 1 : rawAlpha.endsWith('%') ? Number.parseFloat(rawAlpha) / 100 : Number(rawAlpha);
-    // Only in-gamut solid sRGB is comparable by the existing luminance calculation.
     if (![r, g, b].every(value => Number.isFinite(value) && value >= 0 && value <= 255) || !Number.isFinite(alpha)) return null;
     return [r, g, b, Math.max(0, Math.min(1, alpha))];
   };
@@ -151,8 +150,6 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     const scaleY = el instanceof HTMLElement && el.offsetHeight > 0 ? bounds.height / el.offsetHeight : 1;
     let left = bounds.left + el.clientLeft * scaleX, top = bounds.top + el.clientTop * scaleY;
     let right = left + el.clientWidth * scaleX, bottom = top + el.clientHeight * scaleY;
-    // Dual-axis clip has the overflow clip edge. Mixed clip/visible has different
-    // actual paint behavior across engines; its measurement is tracked in #317.
     if (st.overflowX === 'clip' && st.overflowY === 'clip') {
       const parts = st.getPropertyValue('overflow-clip-margin').trim().split(/\s+/);
       const border = parts.includes('border-box'), content = parts.includes('content-box');
@@ -165,10 +162,11 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       bottom = (border ? bounds.bottom : bottom - (content ? padding(st.paddingBottom) * scaleY : 0)) + outset * scaleY;
     }
     const clamped = Number.parseInt(st.getPropertyValue('-webkit-line-clamp') || st.getPropertyValue('line-clamp'), 10) > 0;
+    const mixed = (st.overflowX === 'clip' && st.overflowY === 'visible') || (st.overflowY === 'clip' && st.overflowX === 'visible');
     return {
       el, left, top, right, bottom, clipX, clipY,
-      warnX: clipX && clipsText(st.overflowX) && !clamped,
-      warnY: clipY && clipsText(st.overflowY) && !clamped,
+      warnX: !mixed && clipX && clipsText(st.overflowX) && !clamped,
+      warnY: !mixed && clipY && clipsText(st.overflowY) && !clamped,
     };
   };
 
@@ -179,8 +177,6 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     return false;
   };
 
-  // Each rendered text fragment has one composed owner; clips consume its visible
-  // remainder from nearest box outward. Decorative overflow is never text evidence.
   const observeText = () => {
     const rendered = new Set<Element>();
     const clipped = new Map<Element, { x: boolean; y: boolean }>();
@@ -192,7 +188,6 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       const st = window.getComputedStyle(el);
       if (st.display === 'none' || Number(st.opacity) === 0) continue;
 
-      // Out-of-flow elements escape clipping boxes between them and their containing block.
       const positioned = st.display !== 'contents' && (st.position === 'absolute' || st.position === 'fixed');
       const containingBlock = positioned && el instanceof HTMLElement ? el.offsetParent : null;
       const inherited = positioned
@@ -255,11 +250,20 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
   const interactiveRoles = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option']);
   const interactiveRects: Array<{ el: Element; sel: string; rect: DOMRect }> = [];
 
+  const isInertHidden = (el: Element): boolean => {
+    for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
+      if (cur.hasAttribute('inert')) {
+        const st = window.getComputedStyle(cur);
+        if (Number(st.opacity) === 0 || st.pointerEvents === 'none') return true;
+      }
+    }
+    return false;
+  };
   for (const el of allElements) {
     const tag = el.tagName;
     if (skipTags.has(tag)) continue;
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0 || isInertHidden(el)) continue;
     const rect = el.getBoundingClientRect();
     const hasBox = rect.width >= 1 && rect.height >= 1;
     if (!hasBox && !text.rendered.has(el)) continue;
@@ -314,7 +318,13 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
       if (fgRaw && fgRaw[3] > 0) {
         const bg = resolveEffectiveBg(el);
         if (bg !== null) {
-          const fg: [number, number, number] = fgRaw[3] < 0.999 ? blendOver(fgRaw, bg) : [fgRaw[0], fgRaw[1], fgRaw[2]];
+          let opacityFactor = 1;
+          for (let cur: Element | null = el; cur; cur = composedParent(cur)) {
+            const v = Number(window.getComputedStyle(cur).opacity);
+            if (Number.isFinite(v)) opacityFactor *= Math.max(0, Math.min(1, v));
+          }
+          const fgAlpha = fgRaw[3] * opacityFactor;
+          const fg: [number, number, number] = fgAlpha < 0.999 ? blendOver([fgRaw[0], fgRaw[1], fgRaw[2], fgAlpha], bg) : [fgRaw[0], fgRaw[1], fgRaw[2]];
           const ratio = contrastRatio(fg, bg);
           const isLarge = fontSize >= 24 || (Number(style.fontWeight) >= 700 && fontSize >= 18.667);
           const threshold = isLarge ? 3.0 : 4.5;
@@ -347,15 +357,27 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     const st = window.getComputedStyle(el);
     return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0 && (st.position === 'fixed' || st.position === 'sticky');
   });
+  const hitChain = (x: number, y: number): Element[] => {
+    const chain: Element[] = [];
+    let root: Document | ShadowRoot = document;
+    for (let hops = 0; hops < 16; hops++) {
+      const hit: Element | null = root.elementFromPoint(x, y);
+      if (!hit) break;
+      chain.push(hit);
+      if (hit.shadowRoot) root = hit.shadowRoot;
+      else break;
+    }
+    return chain;
+  };
   if (stickyEls.length) {
     for (const item of interactiveRects) {
-      if (stickyEls.some(s => s !== item.el && s.contains(item.el))) continue;
+      if (stickyEls.some(s => s !== item.el && (s.contains(item.el) || isComposedAncestor(s, item.el)))) continue;
       const cx = item.rect.left + item.rect.width / 2;
       const cy = item.rect.top + item.rect.height / 2;
       if (cx < 0 || cy < 0 || cx > vw || cy > vh) continue;
-      const topEl = document.elementFromPoint(cx, cy);
-      if (topEl && topEl !== item.el && !item.el.contains(topEl)) {
-        const occluder = stickyEls.find(s => s !== item.el && !item.el.contains(s) && (s === topEl || s.contains(topEl)));
+      const chain = hitChain(cx, cy);
+      if (chain.length && chain.some(hit => hit !== item.el && !isComposedAncestor(item.el, hit))) {
+        const occluder = stickyEls.find(s => s !== item.el && !isComposedAncestor(item.el, s) && chain.some(hit => hit === s || isComposedAncestor(s, hit)));
         if (occluder) {
           push({
             kind: 'sticky_occlusion', severity: 'error', selector: item.sel,
@@ -371,13 +393,15 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     for (const el of allElements) {
       const st = window.getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden') continue;
-      const animName = st.animationName;
-      const durSec = Number.parseFloat(st.animationDuration || '0');
-      if (animName && animName !== 'none' && st.animationPlayState === 'running' && durSec > 0.05) {
+      const names = st.animationName.split(',').map(v => v.trim());
+      const durations = st.animationDuration.split(',').map(v => Number.parseFloat(v.trim()));
+      const states = st.animationPlayState.split(',').map(v => v.trim());
+      const running = names.some((name, i) => name && name !== 'none' && states[i] === 'running' && (durations[i] ?? 0) > 0.05);
+      if (running) {
         push({
           kind: 'reduced_motion_ignored', severity: 'warning', selector: shortSelector(el),
-          message: `CSS animation "${animName}" (${st.animationDuration}) still runs under prefers-reduced-motion: reduce.`,
-          styles: { animationName: animName, animationDuration: st.animationDuration, animationIterationCount: st.animationIterationCount },
+          message: `CSS animation "${st.animationName}" (${st.animationDuration}) still runs under prefers-reduced-motion: reduce.`,
+          styles: { animationName: st.animationName, animationDuration: st.animationDuration, animationIterationCount: st.animationIterationCount },
         });
       }
     }
