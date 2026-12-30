@@ -358,3 +358,22 @@ test('TieredDecisionEngine escalates caller effect-like questions independently 
     action_effect: { choice: 'no', confidence: 0.96 },
   });
 });
+
+test('#264: tiered merge omits single model when a contributor lacks attribution', async () => {
+  const req = { state: {}, questions: { q1: { type: 'choice', criteria: { a: 'A', b: 'B' } }, q2: { type: 'choice', criteria: { x: 'X', y: 'Y' } } } };
+  const mk = (primaryModel, escalationModel) => new TieredDecisionEngine({
+    primary: { async decide() { return { answers: { q1: { choice: 'a', confidence: 0.95 }, q2: { choice: 'x', confidence: 0.5 } }, ...(primaryModel ? { model: primaryModel } : {}) }; } },
+    escalation: { async decide() { return { answers: { q2: { choice: 'y', confidence: 0.95 } }, ...(escalationModel ? { model: escalationModel } : {}) }; } },
+  });
+  const unknownEsc = await mk('fast', undefined).decide(req);
+  assert.equal(unknownEsc.model, undefined);
+  assert.deepEqual(unknownEsc.models, ['fast']);
+  const unknownPrim = await mk(undefined, 'fast').decide(req);
+  assert.equal(unknownPrim.model, undefined);
+  assert.deepEqual(unknownPrim.models, ['fast']);
+  const same = await mk('fast', 'fast').decide(req);
+  assert.equal(same.model, 'fast');
+  const diff = await mk('fast', 'strong').decide(req);
+  assert.equal(diff.model, undefined);
+  assert.deepEqual(diff.models, ['fast', 'strong']);
+});

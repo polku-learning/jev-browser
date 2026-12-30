@@ -362,8 +362,8 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         if(!operation)continue;
         if(steps.length>=maxSteps)return finish('stopped','step-limit');
         const current=await readControl(ref);
-        if(!matchesControl(current,operation.expected)||(target.role==='combobox'&&target.tag!=='select'&&!input.applied)){
-          if(target.role==='combobox'&&target.tag!=='select'){
+        if(!matchesControl(current,operation.expected)||(target.role==='combobox'&&target.tag!=='select'&&!target.list&&!input.applied)){
+          if(target.role==='combobox'&&target.tag!=='select'&&!target.list){
             input.ref=await applyCombobox(input,ref,observed,{
               perform:(action,snapshot,value)=>perform(action,snapshot,'input',value,confidences.get(input)!),
               captureChoice:async(ref,value,anchor)=>{const snapshot=await host.captureChoice(ref,value,anchor);captures.add(snapshot);return snapshot;},

@@ -135,9 +135,11 @@ export class TieredDecisionEngine implements DecisionEngine {
       ...(primaryResult.models ?? (primaryResult.model ? [primaryResult.model] : [])),
       ...(escalatedResult.models ?? (escalatedResult.model ? [escalatedResult.model] : [])),
     ])];
+    const attributionComplete = (primaryResult.model !== undefined || (primaryResult.models?.length ?? 0) > 0)
+      && (escalatedResult.model !== undefined || (escalatedResult.models?.length ?? 0) > 0);
     return {
       answers: mergedAnswers,
-      ...(models.length === 1 ? { model: models[0] } : {}),
+      ...(attributionComplete && models.length === 1 ? { model: models[0] } : {}),
       ...(models.length ? { models } : {}),
       usage: sumUsage(primaryResult.usage, escalatedResult.usage),
       elapsedMs: (primaryResult.elapsedMs ?? 0) + (escalatedResult.elapsedMs ?? 0),

@@ -46,6 +46,7 @@ export function describe(el: Element) {
     inputType: el instanceof HTMLInputElement ? input.type : '',
     fieldName: el.getAttribute('name') ?? '',
     popup: el.getAttribute('aria-haspopup') ?? undefined,
+    ...(el.tagName === 'INPUT' && el.getAttribute('list') ? { list: el.getAttribute('list')! } : {}),
     controls: (el.getAttribute('aria-controls') ?? el.getAttribute('aria-owns') ?? '').split(/\s+/).filter(Boolean),
     expanded: el.getAttribute('aria-expanded') === 'true',
     ...(role === 'option' ? {listboxId:el.closest('[role="listbox"]')?.id} : {}),
