@@ -180,3 +180,24 @@ test('unfiltered diagnose cannot mix snapshot counts from an old document with n
   assert.deepEqual(current.headings, ['New']);
   assert.equal(current.pageWide, undefined);
 });
+
+test('a new scoped diagnosis after ordinary same-URL reload adopts only fresh document handles', async t => {
+  let revision = 1;
+  const server = await httpServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(`<!doctype html><main id="editor"><h2>Editor revision ${revision}</h2><form><button>Keep</button></form><div class="noise"><h2>Noise revision ${revision}</h2><form><button>Noise</button></form></div></main>`);
+  });
+  t.after(() => server.close());
+  const { page, core } = await setupBrowser(t);
+  await core.goto(server.url);
+  const options = { scope: '#editor', exclude: ['.noise'] };
+  for (const version of [1, 2, 3]) {
+    revision = version;
+    if (version !== 1) await page.reload();
+    const result = await core.diagnose(options);
+    assert.deepEqual(result.headings, [`Editor revision ${version}`]);
+    assert.equal(result.counts.forms, 1);
+    assert.equal(result.pageWide.counts.forms, 2);
+    assert.deepEqual(result.pageWide.headings, [`Editor revision ${version}`, `Noise revision ${version}`]);
+  }
+});
