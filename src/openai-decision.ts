@@ -66,7 +66,7 @@ function collapseEffectQuestions(request: DecisionRequest): {
     const { actions: _dropped, ...restState } = compactState;
     compactState = restState;
   }
-  return { compact: { state: compactState, questions: compactQuestions }, effectKeys };
+  return { compact: { ...request, state: compactState, questions: compactQuestions }, effectKeys };
 }
 
 function expandEffectAnswers(
@@ -199,7 +199,8 @@ export class OpenAIDecisionEngine implements DecisionEngine {
 
   prepareRequest(request: DecisionRequest): PreparedDecisionRequest {
     const wired = wireDecisionRequest(request);
-    const { compact, effectKeys } = request[actionEffectOwner]
+    if (request[actionEffectOwner]) wired[actionEffectOwner] = true;
+    const { compact, effectKeys } = wired[actionEffectOwner]
       ? collapseEffectQuestions(wired)
       : { compact: wired, effectKeys: [] };
     return {

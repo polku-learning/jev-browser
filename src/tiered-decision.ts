@@ -1,5 +1,5 @@
 import { BrowserError } from './errors.js';
-import type { DecisionEngine, DecisionRequest, DecisionResult, PreparedDecisionRequest } from './decision.js';
+import { actionEffectOwner, type DecisionEngine, type DecisionRequest, type DecisionResult, type PreparedDecisionRequest } from './decision.js';
 
 export interface TieredDecisionOptions {
   /** Fast, calibrated Decision model (e.g. JevDecisionEngine / System One / local classifier). */
@@ -111,9 +111,9 @@ export class TieredDecisionEngine implements DecisionEngine {
 
     this.stats.escalations++;
     this.stats.escalatedOnConfidence++;
-    // If `action` or `action_effect` is uncertain, escalate `action` + `action_effect` / `effect_*` together so the escalation model stays coherent.
+    // Runner-owned action and effect questions must remain coherent. Caller-defined questions retain independent confidence.
     const hasActionEffect = Object.hasOwn(request.questions, 'action_effect');
-    const escalateActionGroup = lowIds.includes('action') || (hasActionEffect && lowIds.includes('action_effect'));
+    const escalateActionGroup = request[actionEffectOwner] === true && (lowIds.includes('action') || (hasActionEffect && lowIds.includes('action_effect')));
     const escalateKeys = escalateActionGroup
       ? new Set([
           ...lowIds,
@@ -125,7 +125,7 @@ export class TieredDecisionEngine implements DecisionEngine {
     const escalatedQuestions = Object.fromEntries(
       Object.entries(request.questions).filter(([id]) => escalateKeys.has(id)),
     );
-    const escalatedResult = await this.escalation.decide({ state: request.state, questions: escalatedQuestions }, options);
+    const escalatedResult = await this.escalation.decide({ ...request, questions: escalatedQuestions }, options);
 
     const mergedAnswers: DecisionResult['answers'] = { ...primaryResult.answers };
     for (const id of escalateKeys) {
