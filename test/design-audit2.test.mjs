@@ -168,3 +168,25 @@ test('design_audit keeps visible text warnings inside inert pointer-events-none 
   assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'tiny_font').map(i => i.selector), ['#inert', '#plain']);
   assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#inert', '#plain']);
 });
+
+test('design_audit distinguishes occluded images from backgrounds still needed after group opacity (#320)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;background:white;color:#111;font:16px/20px sans-serif}
+    .image{background-image:linear-gradient(red,blue);width:220px;padding:10px}
+    .panel{margin:0;background:white;color:#ccc;width:200px;height:44px}
+    .inverted{background:black;color:white}</style>
+    <div class=image><p id=panel class=panel>Opaque text</p></div>
+    <p id=control class=panel>Identical contrast</p>
+    <div class=image style="opacity:.5"><p id=dim class="panel inverted">Dimmed text</p></div>
+    <div class=image><div style="opacity:.5"><p id=unknown class="panel inverted">Image behind translucent group</p></div></div>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  // #panel and #control are both #ccc on opaque white (1.61:1).
+  // #dim is white on black, composited together at 50% over white (~3.98:1).
+  // #unknown instead exposes the outer image after group opacity, so its ratio is not known from colors alone.
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#panel', '#control', '#dim']);
+});
