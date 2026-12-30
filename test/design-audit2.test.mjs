@@ -97,9 +97,18 @@ test('design_audit does not invent a clip warning for mixed-axis overflow (#317)
     <style>body{margin:0;background:white;font:16px/20px sans-serif}
     .c{width:140px;height:20px;margin-left:60px;margin-bottom:50px;white-space:nowrap;overflow-clip-margin:20px}
     .c span{position:relative;left:-12px;background:red;color:red}</style>
-    <div class="c" style="overflow-x:clip;overflow-y:visible"><span>Clipped?</span></div>
-    <div class="c" style="overflow:clip"><span>Clipped?</span></div>
+    <div id="mixed" class="c" style="overflow-x:clip;overflow-y:visible"><span>Clipped?</span></div>
+    <div id="dual" class="c" style="overflow:clip"><span>Clipped?</span></div>
   `);
+  const dualHit = await page.evaluate(() => {
+    const line = document.querySelector('#dual span');
+    const rect = line.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + 2, rect.top + rect.height / 2);
+    return hit === line || line.contains(hit);
+  });
   const result = await runDesignAudit(page, { maxIssues: 100 });
-  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector), []);
+  assert.deepEqual(
+    result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector),
+    dualHit ? [] : ['#dual']
+  );
 });
