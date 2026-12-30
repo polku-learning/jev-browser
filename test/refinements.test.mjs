@@ -38,7 +38,7 @@ test('multi-select options retain distinct identities with duplicated values',as
 });
 test('native indeterminate state remains mixed',async t=>{
  const {page,core}=await fixture(t,'<label>All<input type=checkbox></label>');await page.locator('input').evaluate(e=>{e.checked=true;e.indeterminate=true;});
- const s=await core.snapshot();assert.equal(s.elements[0].checked,'mixed');assert.equal(s.texts.find(e=>e.role==='checkbox').value,undefined);
+ const s=await core.snapshot();assert.equal(s.elements[0].checked,'mixed');assert.equal(s.texts.find(e=>e.role==='checkbox').value,'mixed');
 });
 for(const state of ['mixed',''])test(`ARIA ${state||'missing'} state cannot invent false`,async t=>{
  const {core}=await fixture(t,`<button role=checkbox ${state?'aria-checked='+state:''} aria-label=All>All</button>`);

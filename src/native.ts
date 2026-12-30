@@ -272,20 +272,10 @@ export class NativeBrowser extends BrowserEvents {
     const time = { timeout: op.timeoutMs, signal: op.signal }; op.signal.throwIfAborted();
     return this.action(async () => {
       switch (c.command) {
-        case 'click': {
-          const direct = (!c.button || c.button === 'left') && await isDirectFileChooserTarget(target);
-          await clickOrActivateHiddenCheckable(target, { ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers });
-          this.noteChooserTrigger(direct);
-          break;
-        }
+        case 'click': { const direct = (!c.button || c.button === 'left') && await isDirectFileChooserTarget(target); await clickOrActivateHiddenCheckable(target, { ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers }); this.noteChooserTrigger(direct); break; }
         case 'hover': await target.hover(time); break;
         case 'type': if (c.slowly) { await target.fill('',time); await target.type(c.text,{...time,delay:30}); } else await fillRobust(target,c.text,time); if(c.submit)await target.press('Enter',time); break;
-        case 'press_key': {
-          const direct = await isDirectFileChooserTarget(target);
-          await target.press(c.key,time);
-          this.noteChooserTrigger(direct);
-          break;
-        }
+        case 'press_key': { const direct = await isDirectFileChooserTarget(target); await target.press(c.key,time); this.noteChooserTrigger(direct); break; }
         case 'check': await setCheckedOrActivateHiddenCheckable(target,c.checked,time); break;
         case 'select_option': await target.selectOption(c.indices ? c.indices.map(index=>({index})) : c.by==='label' ? c.values!.map(label=>({label})) : c.by==='value' ? c.values!.map(value=>({value})) : c.values!,time); break;
         default: throw new BrowserError('INVALID_ARGUMENT','This command is not an element primitive.');
@@ -300,21 +290,26 @@ export class NativeBrowser extends BrowserEvents {
       case 'navigate_back': await page.goBack({ ...time, waitUntil: 'domcontentloaded' }); return { url: publicURL(page.url()) };
       case 'navigate_forward': await page.goForward({ ...time, waitUntil: 'domcontentloaded' }); return { url: publicURL(page.url()) };
       case 'reload': await page.reload({ ...time, waitUntil: 'domcontentloaded' }); return { url: publicURL(page.url()) };
-      case 'click': case 'hover': case 'type': case 'check': case 'select_option':
-        return this.executeResolved(c,await this.target(c),op);
+      case 'click': case 'hover': case 'type': case 'check': case 'select_option': return this.executeResolved(c,await this.target(c),op);
       case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(async () => { await page.keyboard.press(c.key); this.noteChooserTrigger(false); });
       case 'fill_form': {
-        const fields = await Promise.all(c.fields.map(async field => {
+        const resolveField = async (field: (typeof c.fields)[number]) => {
           const target = await this.target(field);
           if ('count' in target && await target.count() !== 1) throw new BrowserError('INVALID_ARGUMENT', 'Every form field must resolve to exactly one observed element before filling.');
-          return { field, target };
-        }));
+          return target;
+        };
+        await Promise.all(c.fields.map(resolveField));
+        const applied: string[] = [];
         return this.action(async () => {
-          for (const { field, target } of fields) {
+          for (const field of c.fields) {
             op.signal.throwIfAborted();
+            let target: Locator | ElementHandle<Element>;
+            try { target = await resolveField(field); }
+            catch (error) { throw applied.length ? new BrowserError('STALE_TARGET', `Partially applied fill_form: ${applied.length} of ${c.fields.length} fields filled before the next field became stale. Observe again before retrying.`, { cause: error instanceof Error ? error : undefined }) : error; }
             if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await setCheckedOrActivateHiddenCheckable(target, field.value, time); }
             else if (field.type === 'combobox') { if (typeof field.value === 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Combobox values must be strings.'); await target.selectOption(field.value, time); }
             else { if (typeof field.value !== 'string') throw new BrowserError('INVALID_ARGUMENT', 'Text values must be strings.'); await fillRobust(target, field.value, time); }
+            applied.push(field.ref ?? field.target ?? 'field');
           }
         });
       }
