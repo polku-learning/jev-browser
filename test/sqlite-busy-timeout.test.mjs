@@ -79,3 +79,27 @@ test('transient SQLite init failure is not cached and leaves no open handle', as
   assert.deepEqual((await cache.get('k'))?.answers?.a?.choice, 'x');
   assert.equal((await traj.get('t'))?.instruction, 'i');
 });
+
+for (const Store of [SqliteDecisionCache, SqliteTrajectoryStore]) {
+  test(`${Store.name} drains admitted operations before either concurrent close resolves`, async () => {
+    const store = new Store(':memory:');
+    let admittedSettled = false;
+    let firstCloseSettled = false;
+    const admitted = Promise.allSettled([store.count().then(value => {
+      admittedSettled = true;
+      return value;
+    })]);
+    const firstClose = store.close().then(() => { firstCloseSettled = true; });
+    const lateOperation = assert.rejects(() => store.count(), /is closed/);
+    const secondClose = store.close();
+    await secondClose;
+    const atClose = { admittedSettled, firstCloseSettled };
+    const [result] = await admitted;
+    await firstClose;
+    await lateOperation;
+    assert.deepEqual(atClose, { admittedSettled: true, firstCloseSettled: true });
+    assert.deepEqual(result, { status: 'fulfilled', value: 0 });
+    await assert.rejects(() => store.count(), /is closed/);
+    await store.close();
+  });
+}
