@@ -74,7 +74,7 @@ export function privateFilter(inputs: InputBinding[]): <T>(data: T) => T {
 export const needsBinding = (input: InputBinding) => !input.checkpointed && (!input.applied || !input.ref);
 
 export function bindingQuestions(snapshot: Snapshot, inputs: InputBinding[], allowLater = false): DecisionRequest['questions'] {
-  const controls = snapshot.elements.filter(e => !e.disabled && (!e.readOnly || e.role === 'combobox') && (e.fillable || e.tag === 'select' || ['combobox','checkbox','switch','radio'].includes(e.role)));
+  const controls = snapshot.elements.filter(e => !e.disabled && (!e.readOnly || e.role === 'combobox') && (e.fillable || e.tag === 'select' || ['combobox','checkbox','switch','radio','menuitemcheckbox','menuitemradio'].includes(e.role)));
   if (!controls.length) return {};
   const criteria = Object.fromEntries(controls.map(control => [modelElementId(control.id), { control: modelElementId(control.id) }]));
   return Object.fromEntries(inputs.filter(needsBinding).map((input,index) => [`bind_${index}`, {
@@ -91,10 +91,12 @@ export interface CommitFormInspection {
   states: Map<ElementRef, ControlState>;
   formBusy: boolean;
   formValid: boolean;
+  noValidate: boolean;
   unboundIndices: number[];
 }
 type CommitFramePayload = {
   form: Element[];
+  submitter: Element[];
   controls: Element[];
   boundCount: number;
   required: Element[];
@@ -103,33 +105,45 @@ interface CommitFrameResult {
   states: ControlState[];
   formBusy: boolean;
   formValid: boolean;
+  noValidate: boolean;
   unboundIndices: number[];
 }
 interface CommitFrameGroup {
   form?: ElementRef;
+  submitter?: ElementRef;
   bound: ElementRef[];
   extra: ElementRef[];
   required: { index: number; ref: ElementRef }[];
 }
 function evaluateCommitFrame(_anchor: Element, payload: CommitFramePayload): CommitFrameResult {
+  const controlValid = (el: Element): boolean => {
+    const candidate = el as HTMLInputElement;
+    return (!('validity' in el) || candidate.willValidate === false || candidate.validity.valid) && el.getAttribute('aria-invalid') !== 'true';
+  };
   const readState = (el: Element): ControlState => {
     const input = el as HTMLInputElement;
     let value: string | boolean | string[] | undefined;
     let editable = false;
     if (el instanceof HTMLSelectElement) {
-      const identity = (option: HTMLOptionElement) => JSON.stringify([option.index, option.label, option.value]);
+      const identity = (option: HTMLOptionElement) => JSON.stringify([option.index, option.label.replace(/\s+/g, ' ').trim(), option.value]);
       value = el.multiple ? Array.from(el.selectedOptions, identity) : el.selectedIndex < 0 ? undefined : identity(el.options[el.selectedIndex]!);
     }
     else if (el.getAttribute('role') === 'combobox') value = el.getAttribute('aria-valuetext') ?? (el instanceof HTMLInputElement ? el.value : (el as HTMLElement).innerText);
     else if (el instanceof HTMLInputElement && ['checkbox','radio'].includes(el.type)) value = el.indeterminate ? undefined : el.checked;
-    else if (['checkbox','switch','radio'].includes(el.getAttribute('role') ?? '')) {
+    else if (['checkbox','switch','radio','menuitemcheckbox','menuitemradio'].includes(el.getAttribute('role') ?? '')) {
       const checked = el.getAttribute('aria-checked'); value = checked === 'true' ? true : checked === 'false' ? false : undefined;
     } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) value = input.value;
     else if (el instanceof HTMLElement && el.isContentEditable) { value = el.innerText; editable = true; }
-    return { connected: el.isConnected, value, expanded: el.getAttribute('role') === 'combobox' && el.getAttribute('aria-expanded') === 'true', valid: (!('validity' in el) || input.validity.valid) && el.getAttribute('aria-invalid') !== 'true', ...(editable ? { editable: true } : {}) };
+    return { connected: el.isConnected, value, expanded: el.getAttribute('role') === 'combobox' && el.getAttribute('aria-expanded') === 'true', valid: controlValid(el), ...(editable ? { editable: true } : {}) };
   };
   const formAnchor = payload.form[0];
   const formEl = formAnchor ? ((formAnchor as HTMLInputElement).form ?? formAnchor.closest('form')) : null;
+  const submitterEl = payload.submitter[0];
+  const submitterNoValidate = !!submitterEl && (
+    (submitterEl instanceof HTMLButtonElement && submitterEl.type === 'submit' && submitterEl.formNoValidate) ||
+    (submitterEl instanceof HTMLInputElement && (submitterEl.type === 'submit' || submitterEl.type === 'image') && submitterEl.formNoValidate)
+  );
+  const noValidate = !!formEl && (formEl.noValidate || submitterNoValidate);
   const formBusy = !!formEl && (!!formEl.closest('[aria-busy="true"]') || Array.from(formEl.querySelectorAll('[aria-busy="true"]')).some(node => node.getClientRects().length > 0));
   const states = payload.controls.map(readState);
   const unboundIndices: number[] = [];
@@ -141,8 +155,8 @@ function evaluateCommitFrame(_anchor: Element, payload: CommitFramePayload): Com
       if (reqForm === formEl && !boundNodes.has(reqEl)) unboundIndices.push(index);
     }
   }
-  const formValid = !!formEl && Array.from(formEl.elements).every(control => (!('validity' in control) || (control as HTMLInputElement).validity.valid) && control.getAttribute('aria-invalid') !== 'true');
-  return { states, formBusy, formValid, unboundIndices };
+  const formValid = !!formEl && (noValidate || Array.from(formEl.elements).every(controlValid));
+  return { states, formBusy, formValid, noValidate, unboundIndices };
 }
 const normalizeControlState = (state: ControlState): ControlState =>
   state.editable && typeof state.value === 'string'
@@ -151,7 +165,7 @@ const normalizeControlState = (state: ControlState): ControlState =>
 
 /** This returns local values only. It is not part of the model observation. */
 export async function readControl(ref: ElementRef): Promise<ControlState> {
-  const result = await ref.handle.evaluate(evaluateCommitFrame, { form: [], controls: [ref.handle], boundCount: 0, required: [] });
+  const result = await ref.handle.evaluate(evaluateCommitFrame, { form: [], submitter: [], controls: [ref.handle], boundCount: 0, required: [] });
   return normalizeControlState(result.states[0]!);
 }
 async function inspectCommitFrameFallback(group: CommitFrameGroup): Promise<CommitFormInspection> {
@@ -175,12 +189,14 @@ async function inspectCommitFrameFallback(group: CommitFrameGroup): Promise<Comm
       if (!claimed) unboundIndices.push(index);
     }
   }
-  const formValid = group.form ? await nativeFormValid(group.form).catch(() => false) : false;
-  return { states, formBusy, formValid, unboundIndices };
+  const noValidate = group.form ? await nativeFormNoValidate(group.form, group.submitter).catch(() => false) : false;
+  const formValid = group.form ? (noValidate || await nativeFormValid(group.form).catch(() => false)) : false;
+  return { states, formBusy, formValid, noValidate, unboundIndices };
 }
 /** Batch commit pre-check reads to one evaluation per frame while preserving cross-frame isolation. */
 export async function inspectCommitForm(options: {
   form?: ElementRef;
+  submitter?: ElementRef;
   bound: ElementRef[];
   extra?: ElementRef[];
   required?: ElementRef[];
@@ -194,7 +210,11 @@ export async function inspectCommitForm(options: {
     }
     return group;
   };
-  if (options.form) getGroup(options.form.frame).form = options.form;
+  if (options.form) {
+    const fg = getGroup(options.form.frame);
+    fg.form = options.form;
+    if (options.submitter && options.submitter.frame === options.form.frame) fg.submitter = options.submitter;
+  }
   for (const ref of options.bound) getGroup(ref.frame).bound.push(ref);
   for (const ref of options.extra ?? []) getGroup(ref.frame).extra.push(ref);
   if (options.form) {
@@ -205,6 +225,7 @@ export async function inspectCommitForm(options: {
   const states = new Map<ElementRef, ControlState>();
   let formBusy = false;
   let formValid = false;
+  let noValidate = false;
   const unboundIndices: number[] = [];
   for (const group of groups.values()) {
     const controls = [...group.bound, ...group.extra];
@@ -213,6 +234,7 @@ export async function inspectCommitForm(options: {
     try {
       const result = await anchor.handle.evaluate(evaluateCommitFrame, {
         form: group.form ? [group.form.handle] : [],
+        submitter: group.submitter ? [group.submitter.handle] : [],
         controls: controls.map(ref => ref.handle),
         boundCount: group.bound.length,
         required: group.required.map(({ ref }) => ref.handle),
@@ -221,6 +243,7 @@ export async function inspectCommitForm(options: {
       if (group.form) {
         formBusy = result.formBusy;
         formValid = result.formValid;
+        noValidate = result.noValidate;
         for (const localIndex of result.unboundIndices) unboundIndices.push(group.required[localIndex]!.index);
       }
     } catch {
@@ -229,11 +252,12 @@ export async function inspectCommitForm(options: {
       if (group.form) {
         formBusy = fallback.formBusy;
         formValid = fallback.formValid;
+        noValidate = fallback.noValidate;
         unboundIndices.push(...fallback.unboundIndices);
       }
     }
   }
-  return { states, formBusy, formValid, unboundIndices };
+  return { states, formBusy, formValid, noValidate, unboundIndices };
 }
 
 export function inputAction(input: InputBinding, target: ElementInfo): { action: GroundedAction; value?: string; expected: ControlState['value'] } | undefined {
@@ -256,8 +280,8 @@ export function inputAction(input: InputBinding, target: ElementInfo): { action:
     const identities = chosen.map(option => JSON.stringify([option.index, option.label, option.value]));
     return { action: { kind: 'select', target, valueKey: input.path, optionIndices: indices }, expected: target.multiple ? identities : identities[0] };
   }
-  if (['checkbox','radio','switch'].includes(target.role)) {
-    if (typeof input.value !== 'boolean' || target.role === 'radio' && input.value === false) return;
+  if (['checkbox','radio','switch','menuitemcheckbox','menuitemradio'].includes(target.role)) {
+    if (typeof input.value !== 'boolean' || (target.role === 'radio' || target.role === 'menuitemradio') && input.value === false) return;
     return { action: { kind: input.value ? 'check' : 'uncheck', target, valueKey: input.path }, expected: input.value };
   }
   if (target.fillable && !Array.isArray(input.value) && typeof input.value !== 'boolean') {
@@ -295,10 +319,25 @@ export async function sameNativeForm(a: ElementRef, b: ElementRef): Promise<bool
     return !!form&&form===((other as HTMLInputElement).form??other.closest('form'));
   },b.handle);
 }
+export async function nativeFormNoValidate(ref: ElementRef, submitter?: ElementRef): Promise<boolean> {
+  const formNoValidate = await ref.handle.evaluate(el => {
+    const form = (el as HTMLInputElement).form ?? el.closest('form');
+    return !!form && form.noValidate;
+  });
+  if (formNoValidate) return true;
+  if (!submitter || submitter.frame !== ref.frame) return false;
+  return submitter.handle.evaluate(el =>
+    (el instanceof HTMLButtonElement && el.type === 'submit' && el.formNoValidate) ||
+    (el instanceof HTMLInputElement && (el.type === 'submit' || el.type === 'image') && el.formNoValidate),
+  );
+}
 export async function nativeFormValid(ref: ElementRef): Promise<boolean> {
-  return ref.handle.evaluate(el=>{
-    const form=(el as HTMLInputElement).form??el.closest('form');
-    return !!form&&Array.from(form.elements).every(control=>(!('validity' in control)||(control as HTMLInputElement).validity.valid)&&control.getAttribute('aria-invalid')!=='true');
+  return ref.handle.evaluate(el => {
+    const form = (el as HTMLInputElement).form ?? el.closest('form');
+    return !!form && Array.from(form.elements).every(control => {
+      const candidate = control as HTMLInputElement;
+      return (!('validity' in control) || candidate.willValidate === false || candidate.validity.valid) && control.getAttribute('aria-invalid') !== 'true';
+    });
   });
 }
 export async function nativeFormBusy(ref: ElementRef): Promise<boolean> {

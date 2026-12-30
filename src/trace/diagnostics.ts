@@ -124,7 +124,8 @@ function diffInner(
         collector.truncated = true;
         break;
       }
-      const fieldPath = path === '$' ? key : `${path}.${key}`;
+      const escapedKey = key.replace(/[\\.[\]]/g, '\\$&');
+      const fieldPath = path === '$' ? escapedKey : `${path}.${escapedKey}`;
       const inExpected = Object.hasOwn(expected, key);
       const inObserved = Object.hasOwn(observed, key);
       if (inExpected && !inObserved) {

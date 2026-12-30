@@ -268,8 +268,19 @@ export async function replayTrace(
     };
     if (options.throwOnFailure) {
       const code = primaryFailure.phase === 'oracle' ? 'ASSERTION_FAILED' : 'ACTION_FAILED';
-      const err = new BrowserError(code, formattedFailure);
-      err.details = { failure: primaryFailure };
+      const message =
+        cleanupErrors.length > 0 && primaryFailure.phase !== 'cleanup'
+          ? `${formattedFailure}\nCleanup errors: ${cleanupErrors.join('; ')}`
+          : formattedFailure;
+      const err = new BrowserError(code, message);
+      err.details = {
+        failure: primaryFailure,
+        completedSteps,
+        stepCount: trace.steps.length,
+        durationMs,
+        cleanupCount,
+        ...(cleanupErrors.length > 0 ? { cleanupErrors } : {}),
+      };
       throw err;
     }
     return failedResult;

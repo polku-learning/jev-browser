@@ -201,6 +201,10 @@ export class JevBrowser {
 
   async native(command: NativeCommand, options: OperationOptions = {}): Promise<Record<string, unknown>> {
     const parsed = parseNative(command);
+    if (parsed.command === 'take_screenshot' && (parsed.annotate || parsed.ifChanged)) {
+      const { command: _c, ...rest } = parsed;
+      return this.takeScreenshot(rest, options);
+    }
     return this.exclusive(options, async operation => {
       return executeNativeOp(this.hostSource(), parsed, operation);
     }, parsed.command);

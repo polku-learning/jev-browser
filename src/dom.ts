@@ -7,7 +7,8 @@ const isEditable = (el: Element): el is HTMLElement => el instanceof HTMLElement
 const editableHost = (el: Element) => isEditable(el) && !(el.parentElement && isEditable(el.parentElement));
 const hasEditableDescendant = (el: Element): boolean =>
   Array.from(el.querySelectorAll('[contenteditable]')).some(isEditable);
-const PROGRESS_CONTROL_SELECTOR = 'input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"]';
+const PROGRESS_CONTROL_SELECTOR = 'input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="menuitemcheckbox"],[role="menuitemradio"]';
+const CHECKABLE_ROLES = new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio']);
 /** Displayed text of a context group without the text of form controls or editors inside it. */
 const contextText = (el: Element | null | undefined): string => visibleText(el, { excludeValueHosts: true });
 function context(el: Element): string {
@@ -56,7 +57,7 @@ export function describe(el: Element) {
     disabled: el.matches(':disabled,[aria-disabled="true"]'),
     readOnly: el.matches('[readonly],[aria-readonly="true"]'),
     fillable: isFillable(el),
-    ...(['checkbox', 'radio', 'switch'].includes(role) ? { checked: checkedState(el) } : {}),
+    ...(CHECKABLE_ROLES.has(role) ? { checked: checkedState(el) } : {}),
     ...(isFillable(el)
       ? { filled: el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value.length > 0 : normalize(normalizeEditableText(el.textContent)).length > 0 } : {}),
     ...(options ? { options, multiple: (el as HTMLSelectElement).multiple } : {}),
@@ -184,7 +185,7 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
         if (hrefs >= maxHrefs) truncatedTexts = true;
         else { hrefs++; textKinds.push('href'); textNodes.push(el); texts.push({ text: el.href, context: `${computeAccessibleName(el)} ${context(el)}`, role: 'link', attribute: 'href' }); }
       }
-      if (['checkbox','radio','switch'].includes(role)) {
+      if (CHECKABLE_ROLES.has(role)) {
         const d = describe(el);
         if (displayed >= options.maxTexts) truncatedTexts = true;
         else { displayed++; textKinds.push('checked'); textNodes.push(el); texts.push({ text: d.info.name, context: d.info.context, role, ...(typeof d.info.checked === 'boolean' ? { value: d.info.checked } : {}) }); }
@@ -236,7 +237,7 @@ export function readSemanticText(el: Element, kind: SemanticTextKind) {
   if (!el.isConnected) return null;
   const role = getRole(el) ?? '';
   if (kind === 'checked') {
-    if(!controlVisible(el)||!['checkbox','radio','switch'].includes(role))return null;
+    if(!controlVisible(el)||!CHECKABLE_ROLES.has(role))return null;
     const d=describe(el);
     return {text:d.info.name,context:d.info.context,role,...(typeof d.info.checked==='boolean'?{value:d.info.checked}:{})};
   }

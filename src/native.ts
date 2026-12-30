@@ -203,14 +203,19 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
   }
 }
 
-/** Read element value for native assert, supporting contenteditable hosts with normalized text. */
+/** Read element value for native assert, supporting contenteditable hosts and rejecting <select multiple>. */
 async function readNativeValue(target: Locator | ElementHandle<Element>): Promise<string> {
-  const readEditable = (el: Element) =>
-    el instanceof HTMLElement && el.isContentEditable
-      ? { editable: true as const, text: el.innerText }
-      : { editable: false as const, text: '' };
-  const probe = await ('count' in target ? (target as Locator).evaluate(readEditable) : (target as ElementHandle<Element>).evaluate(readEditable));
-  if (probe.editable) return normalizeEditableText(probe.text);
+  const probeElement = (el: Element) =>
+    el instanceof HTMLSelectElement && el.multiple
+      ? { kind: 'multi-select' as const, text: '' }
+      : el instanceof HTMLElement && el.isContentEditable
+        ? { kind: 'editable' as const, text: el.innerText }
+        : { kind: 'other' as const, text: '' };
+  const probe = await ('count' in target ? (target as Locator).evaluate(probeElement) : (target as ElementHandle<Element>).evaluate(probeElement));
+  if (probe.kind === 'multi-select') {
+    throw new BrowserError('INVALID_ARGUMENT', 'Native value assertion does not support <select multiple> because select.value only reflects the first selected option. Assert option:checked count or individual option checked states instead.');
+  }
+  if (probe.kind === 'editable') return normalizeEditableText(probe.text);
   return target.inputValue();
 }
 
@@ -291,7 +296,8 @@ export class NativeBrowser extends BrowserEvents {
         });
       }
       case 'drag': {
-        const a = await this.host.resolve(c.startTarget ?? c.startRef!, c.frame), b = await this.host.resolve(c.endTarget ?? c.endRef!, c.frame);
+        const a = await this.target({ target: c.startTarget, ref: c.startRef, frame: c.frame });
+        const b = await this.target({ target: c.endTarget, ref: c.endRef, frame: c.frame });
         return this.action(async () => { await a.hover(time); await page.mouse.down(); try { await b.hover(time); } finally { await page.mouse.up(); } });
       }
       case 'wait_for': {
