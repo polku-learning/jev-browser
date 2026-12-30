@@ -20,8 +20,26 @@ const definitions = {
   'file-root': { type: 'string', multiple: true }, 'idle-timeout-ms': { type: 'string' },
   'options-file': { type: 'string' }, 'vision-base-url': { type: 'string' }, 'vision-model': { type: 'string' }, viewport: { type: 'string' }, 'reduced-motion': { type: 'boolean' }, 'color-scheme': { type: 'string' }, locale: { type: 'string' },
 } as const;
+
+const commandOnlyOptions = new Set([
+  'dry-run', 'session', 'scope', 'frame', 'args', 'values', 'fields', 'schema', 'records-scope',
+  'plan-id', 'max-steps', 'exclude', 'idle-timeout-ms',
+]);
+export function assertMcpOptions(values: object): void {
+  const url = (values as { url?: unknown }).url;
+  if (url !== undefined) {
+    let parsed: URL | undefined;
+    try { parsed = new URL(String(url).trim()); } catch {  }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
+      throw new BrowserError('INVALID_URL', '--url must be an absolute HTTP(S) URL.');
+    }
+  }
+  for (const name of Object.keys(values)) {
+    if (commandOnlyOptions.has(name)) throw new BrowserError('INVALID_ARGUMENT', `--${name} is not valid for MCP mode; pass it as a browser command argument instead.`);
+  }
+}
+
 const size = z.object({ width: z.number().int().positive(), height: z.number().int().positive() }).strict();
-// Common Playwright fields are checked here; Playwright validates the rest when the browser starts.
 const optionsFileSchema = z.object({
   browser: z.enum(['chromium', 'firefox', 'webkit']).optional(), headless: z.boolean().optional(),
   launchOptions: z.object({ args: z.array(z.string()).optional(), channel: z.string().min(1).optional(), executablePath: z.string().min(1).optional(), slowMo: z.number().nonnegative().optional() }).loose().optional(),
@@ -35,7 +53,7 @@ const optionsFileSchema = z.object({
   userDataDir: z.string().min(1).optional(), cdpEndpoint: z.string().min(1).optional(), wsEndpoint: z.string().min(1).optional(), cdpHeaders: z.record(z.string(), z.string()).optional(),
 }).strict();
 type OptionsFile = Pick<BrowserLaunchOptions, 'browser' | 'headless' | 'launchOptions' | 'contextOptions' | 'storageState' | 'userDataDir' | 'cdpEndpoint' | 'wsEndpoint' | 'cdpHeaders'>;
-/** Launch and context settings only; paths inside resolve against the working directory, as flags do. */
+
 function readOptionsFile(path: string): OptionsFile {
   let text: string;
   try { text = readFileSync(path, 'utf8'); } catch { throw new BrowserError('INVALID_ARGUMENT', '--options-file could not be read.'); }
@@ -94,7 +112,6 @@ export function parseCLI(argv = process.argv.slice(2)) {
     throw new BrowserError('INVALID_ARGUMENT', reason ? `${reason}. See --help.` : 'Unknown or invalid CLI option. See --help.');
   }
   const { values, positionals } = parsed;
-  // Explicit flags win over the options file, which wins over environment defaults.
   const file = values['options-file'] === undefined ? {} : readOptionsFile(values['options-file']);
   const browserName = values.browser ?? file.browser ?? process.env.JEV_BROWSER ?? 'chromium';
   if (!['chromium', 'firefox', 'webkit'].includes(browserName)) throw new BrowserError('INVALID_ARGUMENT', 'Browser must be chromium, firefox or webkit.');
@@ -102,13 +119,11 @@ export function parseCLI(argv = process.argv.slice(2)) {
   if (values['tool-profile'] !== undefined && !['full', 'compact', 'minimal'].includes(values['tool-profile'])) throw new BrowserError('INVALID_ARGUMENT', '--tool-profile must be full, compact or minimal.');
   if (values.gpu !== undefined && !['auto', 'hardware', 'swiftshader'].includes(values.gpu)) throw new BrowserError('INVALID_ARGUMENT', '--gpu must be auto, hardware or swiftshader.');
   const contextOptions = { ...file.contextOptions, ...contextFlags(values) };
-  // --allow-evaluate is the older spelling of --caps evaluate.
   const capabilities = parseCapabilities(values.caps, values['allow-evaluate']);
   const validBlockTypes = new Set(['image', 'font', 'media', 'stylesheet', 'other']);
   const blockResources = (values['block-resources'] ?? []).flatMap(v => v.split(',')).map(v => v.trim().toLowerCase()).filter(Boolean);
   for (const r of blockResources) if (!validBlockTypes.has(r)) throw new BrowserError('INVALID_ARGUMENT', `Unknown resource type ${JSON.stringify(r)} in --block-resources. Use: image, font, media, stylesheet, other.`);
   const allowedDomains = (values['allowed-domains'] ?? []).flatMap(v => v.split(',')).map(v => v.trim()).filter(Boolean);
-  // Image understanding is opt-in and needs both flags; its key comes only from JEV_VISION_API_KEY, never a Jev key.
   const visionBaseURL = values['vision-base-url']?.trim() || undefined, visionModel = values['vision-model']?.trim() || undefined;
   if ((visionBaseURL === undefined) !== (visionModel === undefined)) throw new BrowserError('INVALID_ARGUMENT', '--vision-base-url and --vision-model must be given together.');
   const visionKey = process.env.JEV_VISION_API_KEY?.trim() || undefined;
@@ -119,7 +134,6 @@ export function parseCLI(argv = process.argv.slice(2)) {
     maxElements: positive(values['max-elements'], '--max-elements'), maxTexts: positive(values['max-texts'], '--max-texts'), maxCandidates: positive(values['max-candidates'], '--max-candidates'),
     cdpEndpoint: values['cdp-endpoint'] ?? file.cdpEndpoint, wsEndpoint: values['ws-endpoint'] ?? file.wsEndpoint, cdpHeaders: file.cdpHeaders, userDataDir: values['user-data-dir'] ?? file.userDataDir,
     storageState: values['storage-state'] ?? file.storageState, storageStateTtlMs: positive(values['storage-state-ttl-ms'], '--storage-state-ttl-ms'), ...(values['safety-policy-file'] ? { safetyPolicy: loadSafetyPolicyFile(values['safety-policy-file']) } : {}), outputDir: values['output-dir'],
-    // CLI/MCP uploads have no implicit read root; --file-root . grants the working directory.
     fileRoots: values['file-root'] ?? [], allowEvaluate: capabilities.includes('evaluate'), screenOnly: values['screen-only'], screenFollowPopups: values['screen-follow-popups'],
     ...(blockResources.length ? { blockResources: blockResources as BrowserLaunchOptions['blockResources'] } : {}),
     ...(allowedDomains.length ? { allowedDomains } : {}),
@@ -161,7 +175,6 @@ export function commandFromCLI(name: string, words: string[], values: ReturnType
   if (values['records-scope']) args.recordsScope = values['records-scope'];
   if (values['plan-id']) args.planId = values['plan-id'];
   if (values['max-steps']) args.maxSteps = positive(values['max-steps'], '--max-steps');
-  // --max-* also set session defaults at launch; commands that observe take them as per-call limits too.
   const schema = Object.hasOwn(commandSchemas, name) ? commandSchemas[name as CommandName] : undefined;
   if (schema && 'shape' in schema && 'maxElements' in schema.shape) {
     if (values['max-elements'] !== undefined) args.maxElements = positive(values['max-elements'], '--max-elements');

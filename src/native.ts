@@ -9,19 +9,17 @@ import { BrowserEvents } from './browser-events.js';
 import type { ParsedNativeCommand } from './native-schemas.js';
 import type { OperationContext } from './types.js';
 const expired = Symbol('expired');
-/** expect.poll's intervals and deadline. Playwright Test itself is not loaded: it refuses to load beside a caller's own copy. */
+
 async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
   const deadline = performance.now() + timeoutMs;
   for (let attempt = 0; ; attempt++) {
     const race = new AbortController();
     try {
       if (attempt) { const interval = [100, 250, 500][attempt - 1] ?? 1000; if (performance.now() + interval >= deadline) return false; await delay(interval, undefined, { signal }); }
-      // Like expect.poll, a read still pending at the deadline is abandoned.
       const actual = await Promise.race([read(), delay(Math.max(0, deadline - performance.now()), expired, { signal: AbortSignal.any([signal, race.signal]) })]);
       if (actual === expired) return false;
       if (Object.is(actual, expected)) return true;
     } catch (error) {
-      // A Playwright wait that timed out is an unmet expectation. Other read errors, such as strict-mode violations, keep their cause.
       signal.throwIfAborted(); if (!(error instanceof Error && error.name === 'TimeoutError')) throw error;
     } finally { race.abort(); }
   }
@@ -78,7 +76,10 @@ async function waitForCondition(
 async function frameHasVisibleText(frame: Frame, text: string): Promise<boolean> {
   if (frame.isDetached()) return false;
   try {
-    return await frame.getByText(text, { exact: false }).first().isVisible();
+    for (const match of await frame.getByText(text, { exact: false }).all()) {
+      if (await match.isVisible()) return true;
+    }
+    return false;
   } catch (error) {
     if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
     throw error;
@@ -101,7 +102,6 @@ async function frameMatchesTarget(frame: Frame, selector: string, state: 'attach
 
 const TEMPORAL_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
 
-/** Normalize common date/time formatting variations to HTML5 input value format. */
 export function normalizeTemporalInput(inputType: string, raw: string): string {
   const text = raw.trim();
   if (!text) return '';
@@ -129,7 +129,6 @@ export function normalizeTemporalInput(inputType: string, raw: string): string {
   return raw;
 }
 
-/** Reliably clear and overwrite text, rich-text contenteditable, and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
 async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
   const readMeta = (el: Element) => {
     if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
@@ -142,7 +141,6 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
 
   const value = meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) ? normalizeTemporalInput(meta.type, rawText) : rawText;
 
-  // For pre-filled temporal inputs, explicitly clear before filling so browsers/controlled components accept the new value.
   if (meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) && meta.value !== '' && meta.value !== value) {
     await target.fill('', time).catch(() => undefined);
   }
@@ -152,7 +150,6 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
     const readVal = (el: Element) => (el as HTMLInputElement | HTMLTextAreaElement).value;
     const after = await ('count' in target ? (target as Locator).evaluate(readVal) : (target as ElementHandle<Element>).evaluate(readVal)).catch(() => value);
     if (after !== value) {
-      // Fallback for stubborn pre-filled date/time or controlled inputs: native value setter + input/change events.
       const forceSet = (el: Element, next: string) => {
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -203,7 +200,6 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
   }
 }
 
-/** Read element value for native assert, supporting contenteditable hosts and rejecting <select multiple>. */
 async function readNativeValue(target: Locator | ElementHandle<Element>): Promise<string> {
   const probeElement = (el: Element) =>
     el instanceof HTMLSelectElement && el.multiple
@@ -219,7 +215,6 @@ async function readNativeValue(target: Locator | ElementHandle<Element>): Promis
   return target.inputValue();
 }
 
-/** Detect whether target resolves to a connected, enabled file input or its label without waiting for attachment. */
 async function isDirectFileChooserTarget(target: Locator | ElementHandle<Element>): Promise<boolean> {
   if ('count' in target) {
     return (target as Locator).evaluateAll(elements => {
@@ -280,7 +275,6 @@ export class NativeBrowser extends BrowserEvents {
         return this.executeResolved(c,await this.target(c),op);
       case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(async () => { await page.keyboard.press(c.key); this.noteChooserTrigger(false); });
       case 'fill_form': {
-        // Resolve all targets first. A missing/expired reference must not partially fill the form.
         const fields = await Promise.all(c.fields.map(async field => {
           const target = await this.target(field);
           if ('count' in target && await target.count() !== 1) throw new BrowserError('INVALID_ARGUMENT', 'Every form field must resolve to exactly one observed element before filling.');
@@ -307,8 +301,14 @@ export class NativeBrowser extends BrowserEvents {
         if (c.frame !== undefined) {
           const frame = page.frames()[c.frame];
           if (!frame || frame.isDetached()) throw new BrowserError('INVALID_ARGUMENT', 'Frame index is not present.');
-          if (c.text !== undefined) await frame.getByText(c.text, { exact: false }).first().waitFor({ timeout: remaining(), signal: op.signal, state: 'visible' });
-          if (c.textGone !== undefined) await frame.getByText(c.textGone, { exact: false }).first().waitFor({ timeout: remaining(), signal: op.signal, state: 'hidden' });
+          if (c.text !== undefined) {
+            const text = c.text;
+            await waitForCondition(() => frameHasVisibleText(frame, text), deadline, op.signal);
+          }
+          if (c.textGone !== undefined) {
+            const textGone = c.textGone;
+            await waitForCondition(async () => !(await frameHasVisibleText(frame, textGone)), deadline, op.signal);
+          }
           if (c.target !== undefined) await frame.locator(c.target).waitFor({ timeout: remaining(), signal: op.signal, state: c.state ?? 'visible' });
           return { status: 'complete', reason: 'verified' };
         }
@@ -363,10 +363,8 @@ export class NativeBrowser extends BrowserEvents {
       case 'downloads': {
         const selected = this.scoped(this.downloads), describe = ({ id, pageId, navigation, download: d }: typeof selected[number]) => ({ id, pageId, navigation, filename: d.suggestedFilename(), url: publicURL(d.url()) });
         if (c.action === 'list') return { downloads: c.allTabs ? this.downloads.map(describe) : selected.map((d, index) => ({ index, ...describe(d) })) };
-        // Ids stay stable while the bounded list drops old entries; an index addresses the selected tab's current list.
         const d = (c.id !== undefined ? this.downloads.find(entry => entry.id === c.id) : selected[c.index!])?.download; if (!d) throw new BrowserError('INVALID_ARGUMENT', 'Download id or index is not present.');
         if (c.action === 'cancel') { await d.cancel(); return { status: 'cancelled' }; }
-        // Never trust a server-provided suggested filename as a path.
         const path = await this.files.outputPath(c.filename ?? `${randomUUID()}.download`); await d.saveAs(path); return { path };
       }
       case 'take_screenshot': {
@@ -381,7 +379,6 @@ export class NativeBrowser extends BrowserEvents {
       case 'network_requests': return { requests: this.scoped(this.requests, c.allTabs, c.clear) };
       case 'evaluate': {
         if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Page evaluation requires allowEvaluate / --caps evaluate.');
-        // This expression is evaluated by Playwright in the page, never as Node code.
         const value = await page.evaluate(`(${c.function})(${JSON.stringify(c.arg ?? null)})`);
         return { value: value ?? null };
       }

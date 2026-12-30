@@ -115,6 +115,32 @@ test('readPage extracts headings and text across light DOM, nested open Shadow D
   assert.equal(truncated.length, full.length);
 });
 
+test('readPage retries rather than mixing old content with a new SPA route', async t => {
+  const server = await httpServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (req.url === '/child') {
+      res.end(`<!doctype html><html><body><main><p id="child">Child old</p><script>
+        const node = document.createTextNode('Child old');
+        Object.defineProperty(node, 'textContent', { get() {
+          if (!parent.__jevRouteChanged) { parent.__jevRouteChanged = true; parent.history.pushState({}, '', '/new'); parent.document.title = 'New route'; parent.document.querySelector('h1').textContent = 'New main'; parent.document.getElementById('main-text').textContent = 'New main'; }
+          return 'Child new';
+        }});
+        document.querySelector('main').appendChild(node);
+      </script></main></body></html>`);
+      return;
+    }
+    res.end(`<!doctype html><html><head><title>Old route</title></head><body><main><h1>Old main</h1><p id="main-text">Old main</p><iframe src="/child"></iframe></main></body></html>`);
+  });
+  t.after(() => server.close());
+  const { core } = await setupBrowser(t);
+  await core.goto(`${server.url}/old`);
+  const result = await core.readPage({ timeoutMs: 3000 });
+  assert.equal(new URL(result.url).pathname, '/new');
+  assert.equal(result.title, 'New route');
+  assert.match(result.text, /New main/);
+  assert.doesNotMatch(result.text, /Old main/);
+});
+
 test('diagnose aggregates shadow DOM and iframe counts, modals, headings, and deepest activeElement', async t => {
   const server = await httpServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
@@ -239,17 +265,24 @@ test('takeScreenshot annotate includes child iframe controls, filters off-viewpo
 
   const overlayAfterViewport = await page.evaluate(() => Boolean(document.getElementById('__jev_som_overlay')));
   assert.equal(overlayAfterViewport, false);
-
   const fullShot = await core.takeScreenshot({ annotate: true, fullPage: true, type: 'png' });
   const fullNames = fullShot.annotations.map(a => a.name);
   assert.ok(fullNames.includes('Main Action'));
   assert.ok(fullNames.includes('Iframe Submit'));
   assert.ok(fullNames.includes('Below Fold Action'), 'fullPage capture must include below-the-fold controls');
-
   const overlayAfterFull = await page.evaluate(() => Boolean(document.getElementById('__jev_som_overlay')));
   assert.equal(overlayAfterFull, false);
 });
-
+test('annotated element screenshot retains the current snapshot ref', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent('<button id="target" style="padding:12px">Target</button><button>Other</button>');
+  const snap = await core.snapshot();
+  const target = snap.elements.find(element => element.name === 'Target');
+  assert.ok(target);
+  const shot = await core.takeScreenshot({ ref: target.id, annotate: true, type: 'png' });
+  assert.ok(shot.annotations.some(annotation => annotation.ref === target.id && annotation.name === 'Target'));
+  assert.equal(await page.evaluate(() => Boolean(document.getElementById('__jev_som_overlay'))), false);
+});
 test('native wait_for resolves iframe text, textGone, and target with and without explicit frame index', async t => {
   const server = await httpServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');
@@ -286,10 +319,8 @@ test('native wait_for resolves iframe text, textGone, and target with and withou
   // Without explicit frame index: wait across all attached frames
   const textRes = await core.native({ command: 'wait_for', text: 'Frame Ready Now' }, { timeoutMs: 3000 });
   assert.equal(textRes.status, 'complete');
-
   const goneRes = await core.native({ command: 'wait_for', textGone: 'Frame Loading...' }, { timeoutMs: 3000 });
   assert.equal(goneRes.status, 'complete');
-
   const targetRes = await core.native({ command: 'wait_for', target: '#frame-ready', state: 'visible' }, { timeoutMs: 3000 });
   assert.equal(targetRes.status, 'complete');
 
@@ -328,7 +359,18 @@ test('native wait_for resolves iframe text, textGone, and target with and withou
     { code: 'INVALID_ARGUMENT' },
   );
 });
-
+test('wait_for text checks every match rather than only the first DOM match', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent('<span hidden>Loading</span><span>Loading</span>');
+  assert.equal((await core.native({ command: 'wait_for', text: 'Loading' }, { timeoutMs: 500 })).status, 'complete');
+  await assert.rejects(core.native({ command: 'wait_for', textGone: 'Loading' }, { timeoutMs: 150 }), { code: 'TIMEOUT' });
+  assert.equal((await core.native({ command: 'wait_for', text: 'Loading', frame: 0 }, { timeoutMs: 500 })).status, 'complete');
+  await page.evaluate(() => document.querySelectorAll('span').forEach(span => { span.hidden = true; }));
+  assert.equal((await core.native({ command: 'wait_for', textGone: 'Loading' }, { timeoutMs: 500 })).status, 'complete');
+  await assert.rejects(core.native({ command: 'wait_for', text: 'Loading' }, { timeoutMs: 150 }), { code: 'TIMEOUT' });
+  await page.evaluate(() => document.querySelectorAll('span').forEach((span, index) => { span.hidden = index === 1; }));
+  assert.equal((await core.native({ command: 'wait_for', text: 'Loading', frame: 0 }, { timeoutMs: 500 })).status, 'complete');
+});
 test('readPage prefers applicable visible main/role=main and avoids auxiliary landmark articles as fallback', async t => {
   const routes = {
     '/aside-article-before-main': `

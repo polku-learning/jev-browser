@@ -38,12 +38,6 @@ const gatewayCallSchema = z.object({
   args: z.record(z.string(), z.unknown()).optional().describe('Arguments object for the command.'),
 }).strict();
 
-/**
- * The caller owns the borrowed core, or its lazy factory's lifetime. Tool calls run one at a time, in arrival order.
- * `capabilities` lists the enabled opt-in tool groups; tools of other groups are not registered. Omitted, every tool is registered.
- * `vision` (lazy factory only) registers browser_screen_decide; a started core reports its own `hasVision`.
- * `toolProfile` controls the startup tool catalog size: `full` (default), `compact` (core + adaptive gateway), or `minimal` (gateway + close only).
- */
 export function createMcpServer(
   browser: JevBrowser | (() => Promise<JevBrowser>),
   options: {
@@ -57,7 +51,6 @@ export function createMcpServer(
 ): McpServer {
   const server = new McpServer({ name: 'jev-browser', version });
   const screenOnly = typeof browser === 'function' ? options.screenOnly === true : browser.screenOnly;
-  // browser_screen_decide is listed only when an image endpoint is configured; for a lazy factory, `vision` says so.
   const vision = typeof browser === 'function' ? options.vision === true : browser.hasVision;
   const redact = options.redact !== false;
   const structuredContent = options.structuredContent !== false;
@@ -70,7 +63,6 @@ export function createMcpServer(
   ).filter(name => name !== 'screen_decide' || vision);
   const enabledSet = new Set<CommandName>(enabledNames);
 
-  // The core is exclusive and answers BUSY; clients commonly send parallel calls, so they wait here instead.
   let queue = Promise.resolve();
   const serial = async <T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> => {
     const previous = queue;
@@ -88,6 +80,19 @@ export function createMcpServer(
     } finally { release(); }
   };
 
+  const awaitStartup = async <T>(start: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+    signal.throwIfAborted();
+    const startup = start();
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      void startup.then(
+        value => { signal.removeEventListener('abort', abort); resolve(value); },
+        error => { signal.removeEventListener('abort', abort); reject(error); },
+      );
+    });
+  };
+
   const formatResult = (name: string, result: object) => {
     const formatted = formatMcpResult(name, result, { redact, structuredContent });
     const isError = name === 'batch_execute' && (result as BatchExecuteResult).status === 'failed';
@@ -100,21 +105,19 @@ export function createMcpServer(
       requireCapability(options.capabilities, name);
       throw new BrowserError('INVALID_ARGUMENT', `Command ${name} is not enabled on this MCP server.`);
     }
-    // A started core validates screen requests with the same schema and can report its current observationId.
     const command = name === 'screen' && started
       ? ({ ...(args as object), command: name } as Command)
       : parseCommand({ ...(args as object), command: name });
-    // An explicit budget also covers waiting for earlier calls. Unparsed screen arguments are validated by the core.
     const timeoutMs = 'timeoutMs' in command ? command.timeoutMs : undefined;
     const signal = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
       ? AbortSignal.any([mcpSignal, AbortSignal.timeout(timeoutMs)])
       : mcpSignal;
     const execute = async () => {
-      const core = typeof browser === 'function' ? await browser() : browser;
+      const core = typeof browser === 'function' ? await awaitStartup(browser, signal) : browser;
+      signal.throwIfAborted();
       started = true;
       return executeCommand(core, command, signal, options.capabilities);
     };
-    // Close is not queued: like SDK close(), it can stop a long-running call.
     const result = name === 'close' ? await execute() : await serial(signal, execute);
     return formatResult(name, result);
   };

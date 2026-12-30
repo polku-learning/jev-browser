@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Page } from 'playwright-core';
 import type { FrameActiveElement } from '../dom-inspect.js';
 import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
 import { publicURL, runJevDomInFrame, type Captured } from '../observation.js';
+import { sameRouteIdentity } from '../url-identity.js';
+import { refId } from './shared.js';
 import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from '../perf-audit.js';
 import type { Operation } from './shared.js';
 import type {
@@ -73,7 +76,11 @@ export async function captureAnnotatedScreenshot(
   const { annotate, ifChanged, ...nativeArgs } = request;
   let annotations: Array<{ index: number; ref: string; role: string; name: string }> | undefined;
   if (annotate) {
-    const snap = await host.snapshot(options);
+    const current = host.snapshotCapture();
+    const requestedRef = nativeArgs.ref ? refId(nativeArgs.ref) : undefined;
+    const snap = requestedRef && current?.data.elements.some(el => el.id === requestedRef) && sameRouteIdentity(host.page().url(), current.rawURL)
+      ? current.data
+      : await host.snapshot(options);
     const fullPage = Boolean(nativeArgs.fullPage);
     const viewport = await host.page().evaluate(() => ({
       width: window.innerWidth,
@@ -147,30 +154,57 @@ export async function captureAnnotatedScreenshot(
   }
 }
 
-export async function extractPageContent(page: Page, maxChars: number): Promise<ReadPageResult> {
-  const headings: string[] = [];
-  const textSegments: string[] = [];
-  let title = '';
-  const mainFrame = page.mainFrame();
-  for (const frame of page.frames()) {
-    const content = await runJevDomInFrame(page, frame, runtime => runtime.readFrameContent());
-    if (!content) continue;
-    if (frame === mainFrame) title = content.title;
-    for (const heading of content.headings) {
-      if (headings.length < 20) headings.push(heading);
+export async function extractPageContent(
+  page: Page,
+  maxChars: number,
+  options: { signal?: AbortSignal; deadline?: number } = {},
+): Promise<ReadPageResult> {
+  for (let attempt = 1; ; attempt++) {
+    const rawURL = page.url();
+    const frameURLs = new Map(page.frames().map(frame => [frame, frame.url()]));
+    try {
+      const headings: string[] = [];
+      const textSegments: string[] = [];
+      let title = '';
+      const mainFrame = page.mainFrame();
+      for (const frame of page.frames()) {
+        options.signal?.throwIfAborted();
+        const content = await runJevDomInFrame(page, frame, runtime => runtime.readFrameContent(), options.signal);
+        if (!content) continue;
+        if (frame === mainFrame) title = content.title;
+        for (const heading of content.headings) {
+          if (headings.length < 20) headings.push(heading);
+        }
+        if (content.text) textSegments.push(content.text);
+      }
+      options.signal?.throwIfAborted();
+      const navigated = !sameRouteIdentity(page.url(), rawURL) || [...frameURLs].some(([frame, url]) =>
+        !frame.isDetached() && !sameRouteIdentity(frame.url(), url),
+      );
+      if (navigated) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being read. Observe again.', { retryable: true });
+      const raw = textSegments.join('\n\n').trim();
+      const truncated = raw.length > maxChars;
+      return {
+        url: publicURL(rawURL),
+        title,
+        headings,
+        text: truncated ? raw.slice(0, maxChars) : raw,
+        length: raw.length,
+        truncated,
+      };
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      if (page.isClosed()) throw error;
+      const navigated = !sameRouteIdentity(page.url(), rawURL) || [...frameURLs].some(([frame, url]) =>
+        !frame.isDetached() && !sameRouteIdentity(frame.url(), url),
+      );
+      const replaced = error instanceof Error && /Execution context was destroyed|Frame (?:was|has been) detached/.test(error.message);
+      if (attempt >= 3 || (!navigated && !replaced)) throw error;
+      const remaining = options.deadline === undefined ? Infinity : options.deadline - performance.now();
+      if (remaining <= 0) throw new BrowserError('STALE_SNAPSHOT', 'Page kept navigating while it was being read. Observe again.', { retryable: true });
+      await delay(Math.min(50 * attempt, remaining), undefined, { signal: options.signal });
     }
-    if (content.text) textSegments.push(content.text);
   }
-  const raw = textSegments.join('\n\n').trim();
-  const truncated = raw.length > maxChars;
-  return {
-    url: publicURL(page.url()),
-    title,
-    headings,
-    text: truncated ? raw.slice(0, maxChars) : raw,
-    length: raw.length,
-    truncated,
-  };
 }
 
 export async function executeWebMcp(

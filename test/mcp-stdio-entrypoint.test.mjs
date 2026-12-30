@@ -45,6 +45,25 @@ test('dist/cli.js mcp invalid startup flags exit 1 with empty stdout and redacte
   }
 });
 
+test('MCP rejects known command-only flags in both entrypoints', () => {
+  for (const [entry, args, flag, code = 'INVALID_ARGUMENT'] of [
+    [mcpEntry, ['--session', 'work', '--tool-profile', 'minimal'], '--session'],
+    [mcpEntry, ['--args', '{not json}'], '--args'],
+    [cliEntry, ['mcp', '--scope', '#main'], '--scope'],
+    [cliEntry, ['--idle-timeout-ms', '1000', 'mcp'], '--idle-timeout-ms'],
+    [cliEntry, ['mcp', '--dry-run'], '--dry-run'],
+    [mcpEntry, ['--url', ''], '--url', 'INVALID_URL'],
+    [cliEntry, ['mcp', '--url', 'file:///tmp/page'], '--url', 'INVALID_URL'],
+  ]) {
+    const result = runEntry(entry, args);
+    assert.equal(result.status, 1, `expected ${flag} to be rejected for ${entry}`);
+    assert.equal(result.stdout, '');
+    const parsed = JSON.parse(result.stderr.trim());
+    assert.equal(parsed.code, code);
+    assert.match(parsed.message, new RegExp(flag.replace('-', '\\-')));
+  }
+});
+
 test('MCP mode rejects stray positional arguments on stderr and guides callers to --url', () => {
   for (const [entry, args] of [
     [mcpEntry, ['https://example.com']],
@@ -98,6 +117,15 @@ test('StdioClientTransport surfaces structured stderr diagnostics when dist/mcp-
   assert.match(parsed.message, /--tool-profile/);
 });
 
+test('dedicated MCP entrypoint suggests dropping the old mcp subcommand', () => {
+  const result = runEntry(mcpEntry, ['mcp']);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  const parsed = JSON.parse(result.stderr.trim());
+  assert.equal(parsed.code, 'INVALID_ARGUMENT');
+  assert.match(parsed.message, /Omit the extra "mcp" subcommand/);
+});
+
 test('dist/mcp-stdio.js handles --help and --version explicitly on stdout', () => {
   const ver = runEntry(mcpEntry, ['--version']);
   assert.equal(ver.status, 0);
@@ -108,13 +136,14 @@ test('dist/mcp-stdio.js handles --help and --version explicitly on stdout', () =
   assert.equal(help.status, 0);
   assert.match(help.stdout, /jev-browser-mcp/);
   assert.match(help.stdout, /--url URL/);
+  assert.match(help.stdout, /--no-structured-content/);
   assert.equal(help.stderr, '');
 });
 
 test('dist/mcp-stdio.js connects cleanly via StdioClientTransport and lists tools', async t => {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [mcpEntry, '--tool-profile', 'minimal'],
+    args: [mcpEntry, '--tool-profile', 'minimal', '--viewport', '800x600'],
     env: offlineEnv,
     stderr: 'pipe',
   });

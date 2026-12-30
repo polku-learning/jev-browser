@@ -194,6 +194,53 @@ test('executeCommand forwards timeoutMs for all 7 single commands and enforces b
   assert.ok(capturedBatchStepTimeout > 0 && capturedBatchStepTimeout <= 150, `expected clamped step timeout <= 150, got ${capturedBatchStepTimeout}`);
 });
 
+test('overlapping MCP calls share lazy startup and a timed-out call never executes late', async t => {
+  let starts = 0;
+  let operations = 0;
+  let releaseStartup;
+  const barrier = new Promise(resolve => { releaseStartup = resolve; });
+  const core = {
+    screenOnly: false,
+    readPage: async () => {
+      operations++;
+      return { url: 'https://example.test/', title: 'Ready', headings: [], text: 'ok', length: 2, truncated: false };
+    },
+  };
+  let startup;
+  const factory = () => startup ??= (async () => {
+    starts++;
+    await barrier;
+    return core;
+  })();
+  const server = createMcpServer(factory);
+  const client = new Client({ name: 'mcp-startup-timeout', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await server.close(); });
+  await server.connect(st);
+  await client.connect(ct);
+
+  await client.listTools();
+  const invalid = await client.callTool({ name: 'browser_evaluate', arguments: { function: '() => 1', target: '#x' } });
+  assert.equal(invalid.isError, true);
+  assert.equal(starts, 0, 'listing and invalid input must not launch');
+
+  const firstCall = client.callTool({ name: 'browser_read', arguments: { timeoutMs: 50 } });
+  const secondCall = client.callTool({ name: 'browser_read', arguments: { timeoutMs: 1000 } });
+  const first = await firstCall;
+  assert.equal(first.isError, true);
+  assert.equal(JSON.parse(first.content[0].text).error.code, 'TIMEOUT');
+  assert.equal(starts, 1);
+  assert.equal(operations, 0);
+
+  releaseStartup();
+  const second = await secondCall;
+  assert.notEqual(second.isError, true, JSON.stringify(second.content));
+  assert.equal(starts, 1, 'the overlapping call reuses the same startup promise');
+  assert.equal(operations, 1);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(operations, 1, 'the timed-out call must not execute after startup finishes');
+});
+
 test('MCP integer fields stay within the timer range and oversized values fail before browser startup', async t => {
   const { client, state, tools } = await connect(t);
   const oversized = tools.flatMap(tool => [...nodes(tool.inputSchema)].filter(node => node.type === 'integer' && !(node.maximum <= 2_147_483_647)).map(() => tool.name));

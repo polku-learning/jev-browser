@@ -359,6 +359,51 @@ describe('Hidden checkable visible-label activation', () => {
     );
   });
 
+  test('help-only labels do not navigate and a later clickable label is used', async t => {
+    const { core, page } = await openFixture(t, scriptedEngine(() => '__none__'));
+    await page.evaluate(() => {
+      document.querySelector('main').insertAdjacentHTML('beforeend', `
+        <input id="help-only-check" type="checkbox" class="sr-only">
+        <label for="help-only-check" style="display:block;width:240px;height:32px;padding:0">
+          <a href="#help-only" style="display:block;width:240px;height:32px">Help</a>
+        </label>
+        <input id="second-label-check" type="checkbox" class="sr-only">
+        <label for="second-label-check" style="pointer-events:none">Explanation</label>
+        <label for="second-label-check" class="custom-label">Toggle</label>
+      `);
+    });
+
+    await assert.rejects(
+      core.native({ command: 'check', target: '#help-only-check', checked: true }, { timeoutMs: 500 }),
+      { code: 'INVALID_ARGUMENT' },
+    );
+    assert.equal(await page.locator('#help-only-check').isChecked(), false);
+    assert.equal(await page.evaluate(() => location.hash), '', 'help-only label must not activate its link');
+
+    await core.native({ command: 'check', target: '#second-label-check', checked: true }, { timeoutMs: 1000 });
+    assert.equal(await page.locator('#second-label-check').isChecked(), true);
+
+    await page.evaluate(() => {
+      document.querySelector('main').insertAdjacentHTML('beforeend', `
+        <input id="disabled-check" type="checkbox" class="sr-only" disabled>
+        <label for="disabled-check" class="custom-label">Unavailable</label>
+        <input id="enabled-check" type="checkbox" class="sr-only">
+        <label for="enabled-check" class="custom-label">Available</label>
+      `);
+    });
+    await assert.rejects(
+      core.native({ command: 'click', target: '#disabled-check' }, { timeoutMs: 300 }),
+      { code: 'TIMEOUT' },
+    );
+    assert.equal(await page.locator('#disabled-check').isDisabled(), true);
+    assert.equal(await page.locator('#disabled-check').isChecked(), false);
+    await page.locator('#disabled-check').evaluate(input => { input.disabled = false; });
+    await core.native({ command: 'click', target: '#disabled-check' }, { timeoutMs: 1000 });
+    assert.equal(await page.locator('#disabled-check').isChecked(), true);
+    await core.native({ command: 'click', target: '#enabled-check' }, { timeoutMs: 1000 });
+    assert.equal(await page.locator('#enabled-check').isChecked(), true);
+  });
+
   test('modal covering visible <label> still fails with TARGET_OBSCURED across native and act', async t => {
     const engine = scriptedEngine(criteria => findChoiceByName(criteria, 'Pattern 1 SR For', 'check'));
     const { core, page } = await openFixture(t, engine);
