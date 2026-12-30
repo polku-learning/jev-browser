@@ -100,6 +100,49 @@ test('exported locators use the recorded accessible form for same-name controls'
     assert.equal(await page.locator('#owned-outside').getAttribute('data-clicked'), 'yes');
   });
 
+  for (const removed of [false, true]) {
+    await t.test(removed ? 'a missing shadow-owned control cannot retarget to another root' : 'native ownership is scoped to the form tree', async () => {
+      await page.setContent('<div id="target-host"></div><div id="decoy-host"></div>');
+      await page.evaluate(() => {
+        for (const [host, name, id] of [
+          ['#target-host', 'Target form', 'target-shadow'],
+          ['#decoy-host', 'Other form', 'decoy-shadow'],
+        ]) {
+          const root = document.querySelector(host).attachShadow({ mode: 'open' });
+          root.innerHTML = `<form aria-label="${name}" id="local-form"></form><button id="${id}" form="local-form" type="button" onclick="this.dataset.clicked='yes'">Save</button>`;
+        }
+      });
+      const snapshot = await core.snapshot();
+      const target = snapshot.elements.find(element => element.name === 'Save' && element.formName === 'Target form');
+      assert.ok(target);
+      const locator = { frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName };
+      if (removed) {
+        await page.locator('#target-shadow').evaluate(element => element.remove());
+        await assert.rejects(executeSteps(locator, 'click'), /Timeout/);
+      } else {
+        await executeSteps(locator, 'click');
+        assert.equal(await page.locator('#target-shadow').getAttribute('data-clicked'), 'yes');
+      }
+      assert.equal(await page.locator('#decoy-shadow').getAttribute('data-clicked'), null);
+    });
+  }
+
+  await t.test('implicit ownership excludes controls in a descendant shadow tree and role-only decoys', async () => {
+    await page.setContent(`<form aria-label="Target form"><div id="nested-host"></div>
+      <a role="button" id="role-decoy" onclick="this.dataset.clicked='yes'">Save</a>
+      <button type="button" id="implicit-owner" onclick="this.dataset.clicked='yes'">Save</button></form>`);
+    await page.evaluate(() => {
+      document.querySelector('#nested-host').attachShadow({ mode: 'open' }).innerHTML = `<button type="button" id="nested-decoy" onclick="this.dataset.clicked='yes'">Save</button>`;
+    });
+    const snapshot = await core.snapshot();
+    const target = snapshot.elements.find(element => element.name === 'Save' && element.formName === 'Target form');
+    assert.ok(target);
+    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
+    assert.equal(await page.locator('#implicit-owner').getAttribute('data-clicked'), 'yes');
+    assert.equal(await page.locator('#nested-decoy').getAttribute('data-clicked'), null);
+    assert.equal(await page.locator('#role-decoy').getAttribute('data-clicked'), null);
+  });
+
   await t.test('title-only native form in a frame is not confused by an ARIA-named title decoy', async () => {
     await page.setContent('<iframe title="Details frame"></iframe>');
     const frame = page.frames()[1];

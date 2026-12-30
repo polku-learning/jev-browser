@@ -14,19 +14,29 @@ const quote = (s: string) => JSON.stringify(s);
 
 // Title-only native forms need not expose a Playwright form landmark. Exclude
 // explicit ARIA names from that fallback so a different named owner cannot match.
+// Native form association follows the actual tree: XPath axes stay within it,
+// unlike CSS locators which can pierce unrelated open shadow roots.
 const formScopeBody = [
   'const names = { name, exact: true };',
   "const roles = root.getByRole('form', names).or(root.getByRole('search', names));",
   "const titles = root.getByTitle(name, { exact: true }).and(root.locator('form:not([aria-label]):not([aria-labelledby])'));",
   "const form = roles.or(titles).and(root.locator('form'));",
-  'const escapedId = await form.evaluate(element => CSS.escape(element.id));',
-  "const descendants = form.locator(':scope :not([form])');",
-  'return escapedId ? descendants.or(root.locator(`[form=${escapedId}]`)) : descendants;',
+  'const escapedId = await form.evaluate(element => {',
+  '  const tree = element.getRootNode();',
+  "  if (!(tree instanceof Document || tree instanceof ShadowRoot) || tree.getElementById(element.id) !== element) return '';",
+  '  return CSS.escape(element.id);',
+  '});',
+  'const owner = escapedId ? form.and(root.locator(`[id=${escapedId}]`)) : form;',
+  "const descendants = owner.locator('xpath=descendant::*[not(@form)]');",
+  'if (!escapedId) return descendants;',
+  "const explicit = owner.locator('xpath=descendant::*[@form] | following::*[@form] | preceding::*[@form] | ancestor::*[@form]');",
+  'return descendants.or(explicit.and(root.locator(`[form=${escapedId}]`)));',
 ] as const;
 
 function locatorExpression(spec: SemanticLocatorSpec, formHelperName: string, inlineHelpers: boolean): string {
   const framePrefix = spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
-  let control = `${framePrefix}.locator(${quote(spec.tag)})`;
+  const tag = `${framePrefix}.locator(${quote(spec.tag)})`;
+  let control = tag;
   if (spec.role && spec.name) {
     control = `${framePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
   } else if (spec.fieldName) {
@@ -39,7 +49,8 @@ function locatorExpression(spec: SemanticLocatorSpec, formHelperName: string, in
   const scope = inlineHelpers
     ? `(async (root: typeof page | ReturnType<typeof page.frames>[number], name: string) => { ${formScopeBody.join(' ')} })(${args})`
     : `${formHelperName}(${args})`;
-  return `${control}.and(await ${scope})`;
+  const nativeControl = spec.name && (spec.role || !spec.fieldName) ? `${control}.and(${tag})` : control;
+  return `${nativeControl}.and(await ${scope})`;
 }
 
 function renderFormScopeHelper(helperName: string): string[] {
