@@ -100,3 +100,44 @@ test('mobile-one-hand preset keeps scrolled sticky occlusion errors even after 3
   assert.ok(result.runs[0].issues.some(issue => issue.kind === 'sticky_occlusion'));
   assert.equal(result.runs[0].summary.issuesTruncated, true);
 });
+
+// WCAG large-scale text is >=24px regular or >=18.67px bold. 18px regular and
+// 14px bold are ordinary text: a ~3.54:1 gray-on-white contrast must fail AA.
+// 24px regular and 19px bold are large: the same contrast passes the 3:1 bar.
+test('contrast threshold treats 18px regular and 14px bold as ordinary, 24px regular and 19px bold as large', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => {
+    await context.close();
+    await browser.close();
+  });
+
+  await page.setContent(`
+    <style>
+      body { margin: 0; background: #ffffff; }
+      .case { color: #888888; background: #ffffff; display: block; }
+      #ordinary-18 { font-size: 18px; font-weight: 400; }
+      #ordinary-14-bold { font-size: 14px; font-weight: 700; }
+      #large-24 { font-size: 24px; font-weight: 400; }
+      #large-19-bold { font-size: 19px; font-weight: 700; }
+    </style>
+    <main>
+      <span id="ordinary-18" class="case">Ordinary eighteen</span>
+      <span id="ordinary-14-bold" class="case">Fourteen bold</span>
+      <span id="large-24" class="case">Large twenty-four</span>
+      <span id="large-19-bold" class="case">Large nineteen bold</span>
+    </main>
+  `);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  const result = await runDesignAudit(page, { maxIssues: 30 });
+  const selectors = new Set(
+    result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector),
+  );
+
+  assert.ok(selectors.has('#ordinary-18'), '18px regular is ordinary text and must fail 4.5:1');
+  assert.ok(selectors.has('#ordinary-14-bold'), '14px bold is ordinary text and must fail 4.5:1');
+  assert.ok(!selectors.has('#large-24'), '24px regular is large text and may pass 3:1');
+  assert.ok(!selectors.has('#large-19-bold'), '19px bold is large text and may pass 3:1');
+});

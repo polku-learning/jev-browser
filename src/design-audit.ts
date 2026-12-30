@@ -46,6 +46,15 @@ export interface DesignAuditResult {
   runs: DesignAuditSnapshot[];
 }
 
+/**
+ * WCAG 2.2 large-scale text: 18pt (24px) regular, or 14pt (~18.67px) bold.
+ * 18px regular and 14px bold are ordinary text and still require the 4.5:1 ratio.
+ */
+export function isLargeScaleText(fontSizePx: number, fontWeight: number): boolean {
+  if (fontSizePx >= 24) return true;
+  return fontWeight >= 700 && fontSizePx >= 18.667;
+}
+
 export interface DesignAuditOptions {
   preset?: 'mobile-one-hand';
   viewports?: readonly ViewportPreset[];
@@ -213,7 +222,9 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
         if (fg && fg[3] > 0.5) {
           const bg = effectiveBg(el);
           const ratio = contrastRatio([fg[0], fg[1], fg[2]], bg);
-          const isLarge = fontSize >= 18 || (fontSize >= 14 && Number(style.fontWeight) >= 700);
+          const fontWeightNum = Number(style.fontWeight);
+          const isBold = fontWeightNum >= 700;
+          const isLarge = fontSize >= 24 || (isBold && fontSize >= 18.667);
           const threshold = isLarge ? 3.0 : 4.5;
           if (ratio < threshold) {
             push({

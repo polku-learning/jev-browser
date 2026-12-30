@@ -36,7 +36,7 @@ export { redactSecrets, redactString } from './redact.js';
 export { formatCompactSnapshot, formatCompactDiff, formatCompactFindResults } from './compact.js';
 export { gpuLaunchArgs, GPU_INSPECT_INIT_SCRIPT, inspectGpuInfo, inspectCanvas } from './gpu-lab.js';
 export type { GpuMode, GpuInfoResult, CanvasInspectOptions, CanvasInspectResult } from './gpu-lab.js';
-export { runDesignAudit, applyPreviewCss } from './design-audit.js';
+export { runDesignAudit, applyPreviewCss, isLargeScaleText } from './design-audit.js';
 export type { DesignIssue, DesignAuditSnapshot, DesignAuditResult, DesignAuditOptions, ViewportPreset, ColorSchemePreset } from './design-audit.js';
 export { runPerfAudit } from './perf-audit.js';
 export type { PerfAuditOptions, PerfAuditResult } from './perf-audit.js';
