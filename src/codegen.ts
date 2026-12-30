@@ -12,21 +12,54 @@ export interface PlaywrightCodegenOptions {
 
 const quote = (s: string) => JSON.stringify(s);
 
-function locatorExpression(spec: SemanticLocatorSpec): string {
+// Title-only native forms need not expose a Playwright form landmark. Exclude
+// explicit ARIA names from that fallback so a different named owner cannot match.
+// Native form association follows the actual tree: XPath axes stay within it,
+// unlike CSS locators which can pierce unrelated open shadow roots.
+const formScopeBody = [
+  'const names = { name, exact: true };',
+  "const roles = root.getByRole('form', names).or(root.getByRole('search', names));",
+  "const titles = root.getByTitle(name, { exact: true }).and(root.locator('form:not([aria-label]):not([aria-labelledby])'));",
+  "const form = roles.or(titles).and(root.locator('form'));",
+  'const escapedId = await form.evaluate(element => {',
+  '  const tree = element.getRootNode();',
+  "  if (!(tree instanceof Document || tree instanceof ShadowRoot) || tree.getElementById(element.id) !== element) return '';",
+  '  return CSS.escape(element.id);',
+  '});',
+  'const owner = escapedId ? form.and(root.locator(`[id=${escapedId}]`)) : form;',
+  "const descendants = owner.locator('xpath=descendant::*[not(@form)]');",
+  'if (!escapedId) return descendants;',
+  "const explicit = owner.locator('xpath=descendant::*[@form] | following::*[@form] | preceding::*[@form] | ancestor::*[@form]');",
+  'return descendants.or(explicit.and(root.locator(`[form=${escapedId}]`)));',
+] as const;
+
+function locatorExpression(spec: SemanticLocatorSpec, formHelperName: string, inlineHelpers: boolean): string {
   const framePrefix = spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
-  const scopePrefix = spec.formName
-    ? `${framePrefix}.locator('form', { hasText: ${quote(redactString(spec.formName))} })`
-    : framePrefix;
+  const tag = `${framePrefix}.locator(${quote(spec.tag)})`;
+  let control = tag;
   if (spec.role && spec.name) {
-    return `${scopePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
+    control = `${framePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
+  } else if (spec.fieldName) {
+    control = `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(redactString(spec.fieldName))}]`)})`;
+  } else if (spec.name) {
+    control = `${framePrefix}.getByLabel(${quote(redactString(spec.name))}, { exact: true })`;
   }
-  if (spec.fieldName) {
-    return `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(redactString(spec.fieldName))}]`)})`;
-  }
-  if (spec.name) {
-    return `${framePrefix}.getByLabel(${quote(redactString(spec.name))}, { exact: true })`;
-  }
-  return `${framePrefix}.locator(${quote(spec.tag)})`;
+  if (!spec.formName) return control;
+  const args = `${framePrefix}, ${quote(redactString(spec.formName))}`;
+  const scope = inlineHelpers
+    ? `(async (root: typeof page | ReturnType<typeof page.frames>[number], name: string) => { ${formScopeBody.join(' ')} })(${args})`
+    : `${formHelperName}(${args})`;
+  const nativeControl = spec.name && (spec.role || !spec.fieldName) ? `${control}.and(${tag})` : control;
+  return `${nativeControl}.and(await ${scope})`;
+}
+
+function renderFormScopeHelper(helperName: string): string[] {
+  return [
+    `async function ${helperName}(root: Page | Frame, name: string) {`,
+    ...formScopeBody.map(line => `  ${line}`),
+    '}',
+    '',
+  ];
 }
 
 function decodePointerSegments(pointer: string): string[] {
@@ -85,16 +118,14 @@ function stepToLine(
   valuesVar: string,
   helperName: string,
   inlinePointer: boolean,
+  formHelperName: string,
 ): string {
-  if (step.locator?.context && !step.locator.formName && !step.locator.fieldName) {
-    return `${'/'.repeat(2)} Ambiguous locator skipped: ${step.kind} ${step.locator.role} "${redactString(step.locator.name)}" is only disambiguated by recorded context "${redactString(step.locator.context)}"`;
-  }
   if (step.kind === 'scroll') {
     const dy = step.direction === 'up' ? -600 : 600;
     return `await page.mouse.wheel(0, ${dy});`;
   }
   if (!step.locator) return `${'/'.repeat(2)} Skipped ${step.kind} step without locator`;
-  const loc = locatorExpression(step.locator);
+  const loc = locatorExpression(step.locator, formHelperName, inlinePointer);
   switch (step.kind) {
     case 'click': return `await ${loc}.click();`;
     case 'hover': return `await ${loc}.hover();`;
@@ -124,11 +155,11 @@ function renderTestBlock(
   record: TrajectoryRecord,
   valuesVar: string,
   helperName: string,
-  testNameOverride?: string,
+  formHelperName: string,
+  testName: string,
 ): string[] {
   const commentPrefix = '/'.repeat(2);
-  const lines = record.steps.map(step => stepToLine(step, valuesVar, helperName, false));
-  const testName = redactString(testNameOverride ?? record.instruction);
+  const lines = record.steps.map(step => stepToLine(step, valuesVar, helperName, false, formHelperName));
   const valueKeys = record.steps.map(stepValueKey).filter((key): key is string => key !== undefined);
   const usesValues = valueKeys.length > 0;
   const usesPage = lines.some(line => !line.startsWith(commentPrefix));
@@ -143,6 +174,31 @@ function renderTestBlock(
   ];
 }
 
+function namedRecords(records: readonly TrajectoryRecord[], testNameOverride?: string) {
+  const named = records.map(record => ({
+    record,
+    title: redactString(records.length === 1 ? testNameOverride ?? record.instruction : record.instruction),
+  }));
+  const reserved = new Set(named.map(({ title }) => title));
+  const used = new Set<string>();
+  const suffixes = new Map<string, number>();
+  return named.map(({ record, title }) => {
+    if (!used.has(title)) {
+      used.add(title);
+      return { record, title };
+    }
+    let suffix = suffixes.get(title) ?? 2;
+    let distinct = `${title} (${suffix})`;
+    while (reserved.has(distinct) || used.has(distinct)) {
+      suffix++;
+      distinct = `${title} (${suffix})`;
+    }
+    suffixes.set(title, suffix + 1);
+    used.add(distinct);
+    return { record, title: distinct };
+  });
+}
+
 export function exportPlaywrightModule(
   records: readonly TrajectoryRecord[],
   options: PlaywrightCodegenOptions = {},
@@ -151,10 +207,12 @@ export function exportPlaywrightModule(
   const format = options.format ?? 'test';
   const valuesVar = options.valuesVar ?? 'values';
   const helperName = valuesVar === 'readValue' ? 'readInputValue' : 'readValue';
+  const formHelperName = valuesVar === 'namedFormControls' ? 'formControlScope' : 'namedFormControls';
+  const usesFormScope = records.some(record => record.steps.some(step => step.locator?.formName && step.kind !== 'scroll' && step.kind !== 'dialog'));
 
   if (format === 'steps') {
     const lines = records.flatMap(record =>
-      record.steps.map(step => stepToLine(step, valuesVar, helperName, true)),
+      record.steps.map(step => stepToLine(step, valuesVar, helperName, true, formHelperName)),
     );
     return lines.join('\n') + (lines.length ? '\n' : '');
   }
@@ -164,18 +222,20 @@ export function exportPlaywrightModule(
       .map(stepValueKey)
       .some((key): key is string => key !== undefined && key.startsWith('/')),
   );
-  const blocks = records.map((record, index) =>
+  const blocks = namedRecords(records, options.testName).map(({ record, title }) =>
     renderTestBlock(
       record,
       valuesVar,
       helperName,
-      records.length === 1 && index === 0 ? options.testName : undefined,
+      formHelperName,
+      title,
     ).join('\n'),
   );
   const header = [
-    `import { test } from '${['@playwright', 'test'].join('/')}';`,
+    `import { test${usesFormScope ? ', type Page, type Frame' : ''} } from '${['@playwright', 'test'].join('/')}';`,
     '',
     ...(usesPointerValues ? renderPointerHelper(helperName) : []),
+    ...(usesFormScope ? renderFormScopeHelper(formHelperName) : []),
     blocks.join('\n\n'),
     '',
   ];
