@@ -162,15 +162,23 @@ export async function extractPageContent(
   for (let attempt = 1; ; attempt++) {
     const rawURL = page.url();
     const frameURLs = new Map(page.frames().map(frame => [frame, frame.url()]));
+    const pageChanged = () => {
+      const frames = page.frames();
+      return !sameRouteIdentity(page.url(), rawURL) || frames.length !== frameURLs.size || frames.some(frame => {
+        const url = frameURLs.get(frame);
+        return url === undefined || frame.isDetached() || !sameRouteIdentity(frame.url(), url);
+      });
+    };
+    const stale = () => new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being read. Observe again.', { retryable: true });
     try {
       const headings: string[] = [];
       const textSegments: string[] = [];
       let title = '';
       const mainFrame = page.mainFrame();
-      for (const frame of page.frames()) {
+      for (const frame of frameURLs.keys()) {
         options.signal?.throwIfAborted();
         const content = await runJevDomInFrame(page, frame, runtime => runtime.readFrameContent(), options.signal);
-        if (!content) continue;
+        if (!content) throw stale();
         if (frame === mainFrame) title = content.title;
         for (const heading of content.headings) {
           if (headings.length < 20) headings.push(heading);
@@ -178,10 +186,7 @@ export async function extractPageContent(
         if (content.text) textSegments.push(content.text);
       }
       options.signal?.throwIfAborted();
-      const navigated = !sameRouteIdentity(page.url(), rawURL) || [...frameURLs].some(([frame, url]) =>
-        !frame.isDetached() && !sameRouteIdentity(frame.url(), url),
-      );
-      if (navigated) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being read. Observe again.', { retryable: true });
+      if (pageChanged()) throw stale();
       const raw = textSegments.join('\n\n').trim();
       const truncated = raw.length > maxChars;
       return {
@@ -195,11 +200,9 @@ export async function extractPageContent(
     } catch (error) {
       options.signal?.throwIfAborted();
       if (page.isClosed()) throw error;
-      const navigated = !sameRouteIdentity(page.url(), rawURL) || [...frameURLs].some(([frame, url]) =>
-        !frame.isDetached() && !sameRouteIdentity(frame.url(), url),
-      );
-      const replaced = error instanceof Error && /Execution context was destroyed|Frame (?:was|has been) detached/.test(error.message);
-      if (attempt >= 3 || (!navigated && !replaced)) throw error;
+      const replaced = error instanceof BrowserError ? error.code === 'STALE_SNAPSHOT' :
+        error instanceof Error && /Execution context was destroyed|Frame (?:was|has been) detached/.test(error.message);
+      if (attempt >= 3 || (!pageChanged() && !replaced)) throw error;
       const remaining = options.deadline === undefined ? Infinity : options.deadline - performance.now();
       if (remaining <= 0) throw new BrowserError('STALE_SNAPSHOT', 'Page kept navigating while it was being read. Observe again.', { retryable: true });
       await delay(Math.min(50 * attempt, remaining), undefined, { signal: options.signal });
