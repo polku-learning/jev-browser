@@ -143,7 +143,7 @@ test('idle timeout does not close a session while a command is still executing',
   t.after(() => sendSession(name, { command: 'close' }).catch(() => {}));
   await openSession(name, { headless: true }, local.url, 300);
   const result = await sendSession(name, { command: 'wait_for', text: 'Ready' });
-  assert.equal(result.status, 'ready');
+  assert.equal(result.status, 'complete');
   const snap = await sendSession(name, { command: 'snapshot' });
   assert.ok(Array.isArray(snap.elements));
   await sendSession(name, { command: 'close' });
