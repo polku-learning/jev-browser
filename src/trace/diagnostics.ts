@@ -88,7 +88,7 @@ function recordDiff(collector: DiffCollector, diff: TraceFieldDiff): void {
 function diffInner(
   expected: unknown,
   observed: unknown,
-  path: string,
+  path: string | null,
   depth: number,
   collector: DiffCollector,
 ): void {
@@ -98,14 +98,14 @@ function diffInner(
   }
   if (Object.is(expected, observed)) return;
   if (depth > MAX_DIFF_DEPTH) {
-    recordDiff(collector, { path, expected, observed, reason: 'mismatch' });
+    recordDiff(collector, { path: path ?? '$', expected, observed, reason: 'mismatch' });
     return;
   }
 
   if (Array.isArray(expected) && Array.isArray(observed)) {
     const maxLen = Math.max(expected.length, observed.length);
     for (let i = 0; i < maxLen && collector.total < MAX_DIFF_COUNT; i += 1) {
-      const elemPath = `${path}[${i}]`;
+      const elemPath = `${path ?? '$'}[${i}]`;
       if (i >= expected.length) {
         recordDiff(collector, { path: elemPath, expected: undefined, observed: observed[i], reason: 'unexpected' });
       } else if (i >= observed.length) {
@@ -124,8 +124,9 @@ function diffInner(
         collector.truncated = true;
         break;
       }
-      const escapedKey = key.replace(/[\\.[\]]/g, '\\$&');
-      const fieldPath = path === '$' ? escapedKey : `${path}.${escapedKey}`;
+      // '$' is only an output marker for the root, never an internal path value.
+      const escapedKey = key === '$' ? '\\$' : key.replace(/[\\.[\]]/g, '\\$&');
+      const fieldPath = path === null ? escapedKey : `${path}.${escapedKey}`;
       const inExpected = Object.hasOwn(expected, key);
       const inObserved = Object.hasOwn(observed, key);
       if (inExpected && !inObserved) {
@@ -139,7 +140,7 @@ function diffInner(
     return;
   }
 
-  recordDiff(collector, { path, expected, observed, reason: 'mismatch' });
+  recordDiff(collector, { path: path ?? '$', expected, observed, reason: 'mismatch' });
 }
 
 function redactDiagnosticValue(value: unknown, seen: WeakSet<object>): unknown {
@@ -200,7 +201,7 @@ function sanitizeDiffs(diffs: readonly TraceFieldDiff[]): TraceFieldDiff[] {
 /** Deterministically computes structured field diffs plus truncation metadata between expected and observed state. */
 export function diffStatesWithMeta(expected: unknown, observed: unknown): TraceStateDiffResult {
   const collector: DiffCollector = { out: [], total: 0, truncated: false };
-  diffInner(expected, observed, '$', 0, collector);
+  diffInner(expected, observed, null, 0, collector);
   const diffs = sanitizeDiffs(collector.out);
   const omittedCount = Math.max(0, collector.total - diffs.length);
   return {

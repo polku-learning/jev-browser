@@ -70,6 +70,19 @@ test('#271: diffStates escapes dots, backslashes, and brackets so literal keys n
   assert.deepEqual(simpleDiffs.map(d => d.path), ['items[0].id', 'user.name']);
 });
 
+test('#271: the root marker is distinct from a literal dollar key and its descendants', () => {
+  const paths = (expected, observed) => diffStates(expected, observed).map(d => d.path);
+  assert.deepEqual(paths({ '$': { x: 1 }, x: 1 }, { '$': { x: 2 }, x: 2 }), ['\\$.x', 'x']);
+  assert.deepEqual(paths(1, 2), ['$']);
+  assert.deepEqual(paths({ '$': 1 }, { '$': 2 }), ['\\$']);
+  assert.deepEqual(paths([1], [2]), ['$[0]']);
+  assert.deepEqual(paths({ '$': [1] }, { '$': [2] }), ['\\$[0]']);
+  assert.deepEqual(paths({ '$': 1, '\\$': 1 }, { '$': 2, '\\$': 2 }), ['\\$', '\\\\$']);
+  assert.deepEqual(paths({ outer: { '$': { x: 1 } } }, { outer: { '$': { x: 2 } } }), ['outer.\\$.x']);
+  assert.deepEqual(paths({ '$': 1 }, {}), ['\\$']);
+  assert.deepEqual(paths({}, { '$': 1 }), ['\\$']);
+});
+
 test('#270: replayTrace throwOnFailure preserves cleanupCount and cleanupErrors alongside primary oracle failures', async () => {
   const fakeBrowser = { page: () => ({ url: () => 'https://example.test/' }) };
   const makeAdapter = ({ failOracle, failCleanup }) => ({
