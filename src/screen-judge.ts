@@ -169,7 +169,13 @@ export async function judgeFromScreen(
     return [id, frameUntrusted ? withUntrustedPageBoundary(raw) : raw];
   }));
   const thresholds = Object.fromEntries(Object.entries(request.items).map(([id, item]) => [id, typeof item === 'object' && item.threshold !== undefined ? item.threshold : base]));
-  const images = screen.frames.map(frame => ({ data: frame.data, mimeType: 'image/png' as const }));
+  // Bind evidence to the same frame copies that supply the judge, before invoking its async adapter.
+  const frames = screen.frames.map(({ data, capturedAt }) => ({ data, capturedAt }));
+  const evidence = {
+    observationId: screen.observationId, viewport: { ...screen.viewport }, freshness: 'snapshot' as const,
+    frames: hashScreenFrames(frames), page: page.kind, pageChars: content.length,
+  };
+  const images = frames.map(frame => ({ data: frame.data, mimeType: 'image/png' as const }));
   const out = await options.judge.judge({ images, state, items }, { signal: options.signal });
   options.signal?.throwIfAborted();
   const result: ScreenJudgeResult['items'] = {};
@@ -181,10 +187,6 @@ export async function judgeFromScreen(
   return {
     passed: failed.length === 0, failed, items: result,
     ...(out.model ? { model: out.model } : {}), ...(out.usage ? { usage: out.usage } : {}),
-    evidence: {
-      observationId: screen.observationId, viewport: { ...screen.viewport }, freshness: 'snapshot',
-      frames: hashScreenFrames(screen.frames),
-      page: page.kind, pageChars: content.length, elapsedMs: performance.now() - start,
-    },
+    evidence: { ...evidence, elapsedMs: performance.now() - start },
   };
 }
