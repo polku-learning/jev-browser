@@ -17,7 +17,7 @@ import {
 } from '../decision.js';
 import { BrowserError, diagnostic, obscuredTarget } from '../errors.js';
 import type { NativeBrowser } from '../native.js';
-import { parseNative, type NativeCommand } from '../native-schemas.js';
+import { nativeReadOnly, parseNative, type NativeCommand, type ParsedNativeCommand } from '../native-schemas.js';
 import {
   capture,
   publicURL,
@@ -50,6 +50,28 @@ export interface ActionExecutionHost {
   getPending: () => Pending | undefined;
   resolveTrajectory: (override?: RunOptions['trajectory']) => ResolvedTrajectoryConfig | undefined;
   scoped: <T>(scope: string | undefined, operation: Operation, fn: (scope: Scope | undefined) => Promise<T>) => Promise<T>;
+}
+
+/** Run a native command in the current exclusive operation, including the normal caller checks. */
+export async function executeNativeOp(
+  host: { options: BrowserOptions; nativeBrowser: NativeBrowser; invalidatePlan: () => Promise<void> },
+  parsed: ParsedNativeCommand, operation: Operation,
+): Promise<Record<string, unknown>> {
+  host.nativeBrowser.guard(parsed.command);
+  const context = { signal: operation.signal, timeoutMs: remainingTime(operation) };
+  if (host.options.allowCommand && (await host.options.allowCommand(structuredClone(parsed), context)) !== true) {
+    throw new BrowserError('ACTION_DENIED', 'The caller policy denied this native operation.');
+  }
+  operation.signal.throwIfAborted();
+  const mutates = !nativeReadOnly.has(parsed.command) &&
+    !(parsed.command === 'tabs' && parsed.action === 'list') &&
+    !(parsed.command === 'downloads' && parsed.action === 'list');
+  if (mutates) operation.effect = true;
+  try {
+    return await host.nativeBrowser.execute(parsed, { signal: operation.signal, timeoutMs: remainingTime(operation) });
+  } finally {
+    if (mutates) await host.invalidatePlan();
+  }
 }
 
 export async function chooseActionOp(

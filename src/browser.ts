@@ -7,7 +7,7 @@ import { BrowserError } from './errors.js';
 import { inspectCanvas, inspectGpuInfo, type CanvasInspectOptions, type CanvasInspectResult, type GpuInfoResult } from './gpu-lab.js';
 import { imageUnderstanding, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { NativeBrowser } from './native.js';
-import { nativeReadOnly, parseNative, type NativeCommand } from './native-schemas.js';
+import { parseNative, type NativeCommand } from './native-schemas.js';
 import type { Captured, Scope } from './observation.js';
 import { createDecisionEngine } from './openai-decision.js';
 import type { PerfAuditOptions, PerfAuditResult } from './perf-audit.js';
@@ -18,7 +18,7 @@ import { screenJudge, type ScreenJudge, type ScreenJudgeRequest, type ScreenJudg
 import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
 import type { TrajectoryStore } from './trajectory.js';
 import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOptions, DiagnoseResult, ExtractOptions, ExtractResult, FindElementsQuery, FindElementsResult, OperationOptions, ReadPageResult, ResumeOptions, RunOptions, RunResult, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult, SemanticLocateOptions, SemanticTarget, Snapshot, WebMcpToolInfo } from './types.js';
-import { chooseActionOp, executeActOp } from './browser/action-execution.js';
+import { chooseActionOp, executeActOp, executeNativeOp } from './browser/action-execution.js';
 import { releaseContinuationPages, storeContinuation } from './browser/continuations.js';
 import { resumeGoalOp, runGoalOp } from './browser/goal-runner.js';
 import { acquirePageLease, assertPageLeaseOwner, captureSnapshotOp, createActionHost, createGoalHost, createScreenHost, createSemanticHost, extractStructuredOp, hasPageLease, isExternalPage, markExternalPage, releasePageLeases, resolveNativeTarget, withScopedRef, type BrowserHostAdapterSource } from './browser/hosts.js';
@@ -202,21 +202,7 @@ export class JevBrowser {
   async native(command: NativeCommand, options: OperationOptions = {}): Promise<Record<string, unknown>> {
     const parsed = parseNative(command);
     return this.exclusive(options, async operation => {
-      const context = { signal: operation.signal, timeoutMs: remainingTime(operation) };
-      if (this.options.allowCommand && (await this.options.allowCommand(structuredClone(parsed), context)) !== true) {
-        throw new BrowserError('ACTION_DENIED', 'The caller policy denied this native operation.');
-      }
-      operation.signal.throwIfAborted();
-      const mutates =
-        !nativeReadOnly.has(parsed.command) &&
-        !(parsed.command === 'tabs' && parsed.action === 'list') &&
-        !(parsed.command === 'downloads' && parsed.action === 'list');
-      if (mutates) operation.effect = true;
-      try {
-        return await this.nativeBrowser.execute(parsed, { signal: operation.signal, timeoutMs: remainingTime(operation) });
-      } finally {
-        if (mutates) await this.invalidatePlan();
-      }
+      return executeNativeOp(this.hostSource(), parsed, operation);
     }, parsed.command);
   }
 
@@ -394,7 +380,7 @@ export class JevBrowser {
 
   async perfAudit(options: OperationOptions & PerfAuditOptions = {}): Promise<PerfAuditResult> {
     const src = this.hostSource();
-    return runPerfAuditOp({ ...src, exclusive: (opts, fn, command) => this.exclusive(opts, () => fn(), command) }, options);
+    return runPerfAuditOp({ ...src, native: (command, operation) => executeNativeOp(src, parseNative(command), operation) }, options);
   }
 
   getBlockedPolicyEvents(): BlockedPolicyEvent[] { return [...this.blockedPolicyEvents]; }

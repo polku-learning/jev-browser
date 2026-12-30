@@ -24,6 +24,13 @@ export interface PerfAuditOptions {
   budgets?: PerfBudgets;
 }
 
+type FailedRequest = { url: string; method?: string; status?: number; failure?: string };
+type PerfRuntimeHealth = { consoleErrors?: string[]; failedRequests?: FailedRequest[] };
+type NetworkHealth = { http4xxCount: number; http5xxCount: number; failedRequests: FailedRequest[] }
+  | { http4xxCount?: never; http5xxCount?: never; failedRequests?: never };
+type ConsoleHealth = { consoleErrorCount: number; consoleErrors: string[] }
+  | { consoleErrorCount?: never; consoleErrors?: never };
+
 export interface PerfAuditResult {
   url: string;
   title: string;
@@ -31,9 +38,9 @@ export interface PerfAuditResult {
   requestedThrottle?: 'none' | 'mobile';
   throttleWarning?: string;
   timing: {
-    ttfbMs: number;
-    domContentLoadedMs: number;
-    loadMs: number;
+    ttfbMs?: number;
+    domContentLoadedMs?: number;
+    loadMs?: number;
     fcpMs?: number;
     lcpMs?: number;
     lcpElement?: string;
@@ -61,19 +68,14 @@ export interface PerfAuditResult {
   };
   serverTiming: ServerTimingMetric[];
   serverTimingSummary: Record<string, { count: number; totalMs: number; maxMs: number }>;
-  health: {
-    http4xxCount: number;
-    http5xxCount: number;
-    consoleErrorCount: number;
-    failedRequests: Array<{ url: string; method?: string; status?: number; failure?: string }>;
-    consoleErrors: string[];
-  };
+  /** Each group is omitted if its source was not observed, rather than reported as zero. */
+  health: NetworkHealth & ConsoleHealth;
   passed: boolean;
   violations: string[];
   diff?: {
     verdict: 'improved' | 'regressed' | 'mixed' | 'unchanged';
-    ttfbDeltaMs: number;
-    loadDeltaMs: number;
+    ttfbDeltaMs?: number;
+    loadDeltaMs?: number;
     lcpDeltaMs?: number;
     clsDelta: number;
     fpsDelta: number;
@@ -89,7 +91,7 @@ export async function runPerfAudit(
   page: Page,
   options: PerfAuditOptions = {},
   previous?: PerfAuditResult,
-  runtimeHealth?: { consoleErrors?: string[]; failedRequests?: Array<{ url: string; method?: string; status?: number; failure?: string }> },
+  runtimeHealth?: PerfRuntimeHealth | (() => Promise<PerfRuntimeHealth>),
 ): Promise<PerfAuditResult> {
   const sampleFpsMs = Math.min(Math.max(options.sampleFpsMs ?? 400, 100), 2000);
   const requestedThrottle = options.throttle ?? 'none';
@@ -253,9 +255,10 @@ export async function runPerfAudit(
       return {
         title: document.title,
         timing: {
-          ttfbMs: nav ? Math.round(Math.max(0, nav.responseStart - nav.requestStart)) : 0,
-          domContentLoadedMs: nav ? Math.round(Math.max(0, nav.domContentLoadedEventEnd - nav.startTime)) : 0,
-          loadMs: nav ? Math.round(Math.max(0, nav.loadEventEnd - nav.startTime)) : 0,
+          // An absent navigation entry or an event not yet recorded is not a zero-duration measurement.
+          ...(nav && nav.responseStart > 0 ? { ttfbMs: Math.round(Math.max(0, nav.responseStart - nav.requestStart)) } : {}),
+          ...(nav && nav.domContentLoadedEventEnd > 0 ? { domContentLoadedMs: Math.round(Math.max(0, nav.domContentLoadedEventEnd - nav.startTime)) } : {}),
+          ...(nav && nav.loadEventEnd > 0 ? { loadMs: Math.round(Math.max(0, nav.loadEventEnd - nav.startTime)) } : {}),
           ...(fcp ? { fcpMs: Math.round(fcp.startTime) } : {}),
           ...(lcpMs !== undefined ? { lcpMs } : {}),
           ...(lcpElement ? { lcpElement } : {}),
@@ -288,20 +291,27 @@ export async function runPerfAudit(
       };
     }, sampleFpsMs);
 
-    const allFailedRequests = runtimeHealth?.failedRequests ?? [];
-    const allConsoleErrors = runtimeHealth?.consoleErrors ?? [];
-    const failedRequests = allFailedRequests.slice(-30);
-    const consoleErrors = allConsoleErrors.slice(-30);
-    const http4xxCount = allFailedRequests.filter(r => typeof r.status === 'number' && r.status >= 400 && r.status < 500).length;
-    const http5xxCount = allFailedRequests.filter(r => typeof r.status === 'number' && r.status >= 500).length;
-    const consoleErrorCount = allConsoleErrors.length;
+    // The SDK supplies the live telemetry reader so it observes errors through the end of this sample.
+    const telemetry = typeof runtimeHealth === 'function' ? await runtimeHealth() : runtimeHealth;
+    const failed = telemetry?.failedRequests;
+    const errors = telemetry?.consoleErrors;
+    const network: NetworkHealth = failed === undefined ? {} : {
+      http4xxCount: failed.filter(r => typeof r.status === 'number' && r.status >= 400 && r.status < 500).length,
+      http5xxCount: failed.filter(r => typeof r.status === 'number' && r.status >= 500).length,
+      failedRequests: failed.slice(-30),
+    };
+    const consoleHealth: ConsoleHealth = errors === undefined ? {} : {
+      consoleErrorCount: errors.length, consoleErrors: errors.slice(-30),
+    };
     const violations: string[] = [];
     const budgets = options.budgets;
-    if (budgets?.maxTtfbMs !== undefined && measured.timing.ttfbMs > budgets.maxTtfbMs) {
-      violations.push(`TTFB ${measured.timing.ttfbMs}ms exceeded budget ${budgets.maxTtfbMs}ms`);
-    }
-    if (budgets?.maxLcpMs !== undefined && measured.timing.lcpMs !== undefined && measured.timing.lcpMs > budgets.maxLcpMs) {
-      violations.push(`LCP ${measured.timing.lcpMs}ms exceeded budget ${budgets.maxLcpMs}ms`);
+    for (const [name, value, max] of [
+      ['TTFB', measured.timing.ttfbMs, budgets?.maxTtfbMs],
+      ['LCP', measured.timing.lcpMs, budgets?.maxLcpMs],
+    ] as const) {
+      if (max === undefined) continue;
+      if (value === undefined) violations.push(`${name} not observed; cannot verify budget ${max}ms`);
+      else if (value > max) violations.push(`${name} ${value}ms exceeded budget ${max}ms`);
     }
     if (budgets?.maxServerTimingMs !== undefined) {
       for (const [name, s] of Object.entries(measured.serverTimingSummary)) {
@@ -310,11 +320,15 @@ export async function runPerfAudit(
         }
       }
     }
-    if (budgets?.failOn5xx !== false && http5xxCount > 0) {
-      violations.push(`Detected ${http5xxCount} HTTP 5xx response(s)`);
+    // SDK/collector audits retain the default 5xx gate; standalone measurements without a
+    // network source require it only when explicitly requested.
+    if (budgets?.failOn5xx ?? (typeof runtimeHealth === 'function' || failed !== undefined)) {
+      if (network.http5xxCount === undefined) violations.push('HTTP 5xx not observed; cannot verify health budget');
+      else if (network.http5xxCount > 0) violations.push(`Detected ${network.http5xxCount} HTTP 5xx response(s)`);
     }
-    if (budgets?.failOnConsoleError && consoleErrorCount > 0) {
-      violations.push(`Detected ${consoleErrorCount} console error(s)`);
+    if (budgets?.failOnConsoleError) {
+      if (consoleHealth.consoleErrorCount === undefined) violations.push('Console errors not observed; cannot verify health budget');
+      else if (consoleHealth.consoleErrorCount > 0) violations.push(`Detected ${consoleHealth.consoleErrorCount} console error(s)`);
     }
 
     const result: PerfAuditResult = {
@@ -322,34 +336,29 @@ export async function runPerfAudit(
       throttle: appliedThrottle,
       ...(throttleWarning ? { requestedThrottle, throttleWarning } : {}),
       ...measured,
-      health: {
-        http4xxCount,
-        http5xxCount,
-        consoleErrorCount,
-        failedRequests,
-        consoleErrors,
-      },
+      health: { ...network, ...consoleHealth },
       passed: violations.length === 0,
       violations,
     };
 
     if (options.compareBaseline && previous) {
-      const ttfbDeltaMs = result.timing.ttfbMs - previous.timing.ttfbMs;
-      const loadDeltaMs = result.timing.loadMs - previous.timing.loadMs;
-      const lcpDeltaMs = result.timing.lcpMs !== undefined && previous.timing.lcpMs !== undefined
-        ? result.timing.lcpMs - previous.timing.lcpMs
-        : undefined;
+      const delta = (now: number | undefined, before: number | undefined) =>
+        now !== undefined && before !== undefined ? now - before : undefined;
+      const ttfbDeltaMs = delta(result.timing.ttfbMs, previous.timing.ttfbMs);
+      const loadDeltaMs = delta(result.timing.loadMs, previous.timing.loadMs);
+      const lcpDeltaMs = delta(result.timing.lcpMs, previous.timing.lcpMs);
       const clsDelta = Math.round((result.timing.cls - previous.timing.cls) * 10000) / 10000;
       const fpsDelta = Math.round((result.animation.fps - previous.animation.fps) * 10) / 10;
       const transferDeltaKB = Math.round(((result.resources.totalTransferBytes - previous.resources.totalTransferBytes) / 1024) * 10) / 10;
 
-      const better = (lcpDeltaMs !== undefined && lcpDeltaMs < -50) || loadDeltaMs < -50 || fpsDelta > 5 || transferDeltaKB < -20 || clsDelta < -0.02;
-      const worse = (lcpDeltaMs !== undefined && lcpDeltaMs > 50) || loadDeltaMs > 50 || fpsDelta < -5 || transferDeltaKB > 20 || clsDelta > 0.02;
+      const timingDeltas = [ttfbDeltaMs, loadDeltaMs, lcpDeltaMs];
+      const better = timingDeltas.some(d => d !== undefined && d < -50) || fpsDelta > 5 || transferDeltaKB < -20 || clsDelta < -0.02;
+      const worse = timingDeltas.some(d => d !== undefined && d > 50) || fpsDelta < -5 || transferDeltaKB > 20 || clsDelta > 0.02;
       const verdict = better && worse ? 'mixed' : better ? 'improved' : worse ? 'regressed' : 'unchanged';
       result.diff = {
         verdict,
-        ttfbDeltaMs,
-        loadDeltaMs,
+        ...(ttfbDeltaMs !== undefined ? { ttfbDeltaMs } : {}),
+        ...(loadDeltaMs !== undefined ? { loadDeltaMs } : {}),
         ...(lcpDeltaMs !== undefined ? { lcpDeltaMs } : {}),
         clsDelta,
         fpsDelta,

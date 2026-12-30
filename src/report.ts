@@ -8,6 +8,8 @@ export interface RunReportMeta {
   generatedAt?: string;
 }
 
+const timingLabel = (ms: number | undefined) => ms === undefined ? 'unobserved' : `${ms}ms`;
+
 const esc = (value: unknown): string =>
   String(value ?? '')
     .replaceAll('&', '&amp;')
@@ -73,7 +75,7 @@ export function renderRunReportHtml(rawResult: RunResult, rawMeta: RunReportMeta
     : '';
 
   const perfSection = result.perfAudit
-    ? `<section><h2>Performance &amp; Server-Timing (${result.perfAudit.passed ? 'PASSED' : 'VIOLATIONS'})</h2><p>TTFB: ${result.perfAudit.timing.ttfbMs}ms · LCP: ${result.perfAudit.timing.lcpMs ?? '—'}ms · FPS: ${result.perfAudit.animation.fps} · 4xx: ${result.perfAudit.health.http4xxCount} · 5xx: ${result.perfAudit.health.http5xxCount} · Console Errors: ${result.perfAudit.health.consoleErrorCount}</p>${Object.keys(result.perfAudit.serverTimingSummary).length ? `<table><thead><tr><th>Server-Timing Metric</th><th>Count</th><th>Max (ms)</th><th>Total (ms)</th></tr></thead><tbody>${Object.entries(result.perfAudit.serverTimingSummary).map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td>${v.count}</td><td>${v.maxMs}</td><td>${v.totalMs}</td></tr>`).join('')}</tbody></table>` : ''}</section>`
+    ? `<section><h2>Performance &amp; Server-Timing (${result.perfAudit.passed ? 'PASSED' : 'VIOLATIONS'})</h2><p>TTFB: ${timingLabel(result.perfAudit.timing.ttfbMs)} · LCP: ${timingLabel(result.perfAudit.timing.lcpMs)} · FPS: ${result.perfAudit.animation.fps} · 4xx: ${result.perfAudit.health.http4xxCount ?? 'unobserved'} · 5xx: ${result.perfAudit.health.http5xxCount ?? 'unobserved'} · Console Errors: ${result.perfAudit.health.consoleErrorCount ?? 'unobserved'}</p>${Object.keys(result.perfAudit.serverTimingSummary).length ? `<table><thead><tr><th>Server-Timing Metric</th><th>Count</th><th>Max (ms)</th><th>Total (ms)</th></tr></thead><tbody>${Object.entries(result.perfAudit.serverTimingSummary).map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td>${v.count}</td><td>${v.maxMs}</td><td>${v.totalMs}</td></tr>`).join('')}</tbody></table>` : ''}</section>`
     : '';
 
   const policySection = result.blockedPolicyEvents?.length
