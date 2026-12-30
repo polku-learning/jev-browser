@@ -6,10 +6,11 @@ import { JevBrowser, renderRunReportHtml, runPerfAudit } from '../dist/index.js'
 
 // Run the actual browser evaluation with independent, deterministic platform timing records.
 class FixturePage extends EventEmitter {
-  constructor({ navigation, lcp, failureDuringSample = false } = {}) {
+  constructor({ navigation, lcp, duringSample, failureDuringSample = false } = {}) {
     super();
     this.navigation = navigation;
     this.lcp = lcp;
+    this.duringSample = duringSample;
     this.failureDuringSample = failureDuringSample;
     this.failed = false;
     this.ctx = new EventEmitter();
@@ -28,21 +29,32 @@ class FixturePage extends EventEmitter {
   }
   async evaluate(fn, arg) {
     let now = 0;
+    let arrived = false;
     const page = this;
+    const entries = {
+      'largest-contentful-paint': page.lcp === undefined ? [] : [{ startTime: page.lcp, element: { id: 'early', tagName: 'H1' } }],
+      'layout-shift': [],
+      longtask: [],
+    };
     const context = vm.createContext({
       document: { title: 'Fixture' }, location: { href: this.url(), origin: 'https://example.test' }, URL,
       performance: { now: () => now, getEntriesByType: type => type === 'navigation' && page.navigation ? [page.navigation] : [] },
       requestAnimationFrame: callback => queueMicrotask(() => {
         now += 16;
         if (page.failureDuringSample && !page.failed && now >= 32) page.fail();
+        if (!arrived && page.duringSample && now >= page.duringSample.at) {
+          arrived = true;
+          for (const [type, added] of Object.entries(page.duringSample.entries)) entries[type].push(...added);
+        }
         callback(now);
       }),
       PerformanceObserver: class {
         observe({ type }) {
-          if (type === 'largest-contentful-paint' && page.lcp === undefined) throw new Error('Unsupported observation');
+          if (type === 'largest-contentful-paint' && page.lcp === undefined
+            && !page.duringSample?.entries[type]) throw new Error('Unsupported observation');
           this.type = type;
         }
-        takeRecords() { return this.type === 'largest-contentful-paint' ? [{ startTime: page.lcp }] : []; }
+        takeRecords() { return entries[this.type]; }
         disconnect() {}
       },
     });
@@ -90,6 +102,34 @@ test('requested performance budgets require observed timings; true measured zero
   assert.match(report, /LCP: unobserved/);
   assert.match(report, /5xx: unobserved/);
   assert.match(report, /Console Errors: unobserved/);
+});
+
+test('browser vitals report entries that arrive during the same FPS sample (#298)', async () => {
+  const options = { sampleFpsMs: 700, budgets: { maxLcpMs: 174 } };
+  const duringSample = { at: 432, entries: {
+    'largest-contentful-paint': [{ startTime: 428, element: { id: 'late', tagName: 'H1' } }],
+    'layout-shift': [{ startTime: 424, value: 0.2, hadRecentInput: false }, { startTime: 429, value: 0.5, hadRecentInput: true }],
+    longtask: [{ startTime: 354, duration: 60 }],
+  } };
+  const stable = await runPerfAudit(new FixturePage({ lcp: 24 }), options);
+  assert.equal(stable.timing.lcpMs, 24);
+  assert.equal(stable.passed, true);
+
+  for (const lcp of [24, undefined]) {
+    const result = await runPerfAudit(new FixturePage({ lcp, duringSample }), options);
+    assert.deepEqual({
+      lcpMs: result.timing.lcpMs, lcpElement: result.timing.lcpElement,
+      cls: result.timing.cls, longTaskCount: result.timing.longTaskCount,
+      longTaskTotalMs: result.timing.longTaskTotalMs,
+      passed: result.passed,
+    }, { lcpMs: 428, lcpElement: '#late', cls: 0.2, longTaskCount: 1, longTaskTotalMs: 60, passed: false });
+    assert.deepEqual(result.violations, ['LCP 428ms exceeded budget 174ms']);
+  }
+  const withoutElement = await runPerfAudit(new FixturePage({
+    lcp: 24, duringSample: { at: 432, entries: { 'largest-contentful-paint': [{ startTime: 428 }] } },
+  }), options);
+  assert.equal(withoutElement.timing.lcpMs, 428);
+  assert.equal(withoutElement.timing.lcpElement, undefined, 'do not attribute the latest LCP to an earlier candidate');
 });
 
 test('performance baseline verdict includes material changes in observed TTFB (#295)', async () => {

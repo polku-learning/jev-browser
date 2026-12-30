@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runPerfAudit } from '../dist/index.js';
-import { fixtureBrowser } from './helpers.mjs';
+import { fixtureBrowser, httpServer } from './helpers.mjs';
 
 test('perf_audit counts all observed 5xx/4xx requests and console errors beyond the 30-item detail cap (#241)', async t => {
   const browser = await fixtureBrowser();
@@ -222,4 +222,58 @@ test('perf_audit preserves transferSize=0 for cached same-origin resources and d
   assert.equal(warm.resources.byType.script.encodedBytes, 102400);
   assert.equal(warm.diff?.transferDeltaKB, -100.3);
   assert.ok(warm.diff?.verdict === 'improved' || warm.diff?.verdict === 'mixed', `expected improved/mixed verdict, got ${warm.diff?.verdict}`);
+});
+
+
+test('perf_audit rejects a larger real contentful paint that arrives during sampling (#298)', async t => {
+  const fixture = await httpServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end('<!doctype html><style>body{margin:0}h1{margin:0}#early{font-size:40px}#late{font-size:96px;line-height:1.1}</style><h1 id="early">Early heading</h1><main></main>');
+  });
+  t.after(() => fixture.close());
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+
+  await page.goto(fixture.url);
+  if (!await page.evaluate(() => PerformanceObserver.supportedEntryTypes.includes('largest-contentful-paint'))) {
+    t.skip('Browser does not expose LCP');
+    return;
+  }
+
+  const readLatest = () => {
+    const observer = new PerformanceObserver(() => {});
+    observer.observe({ type: 'largest-contentful-paint', buffered: true });
+    const entry = observer.takeRecords().at(-1);
+    observer.disconnect();
+    return entry ? { time: entry.startTime, size: entry.size, id: entry.element?.id } : null;
+  };
+  await page.waitForFunction(readLatest);
+  const early = await page.evaluate(readLatest);
+  assert.equal(early.id, 'early');
+  const budget = Math.ceil(early.time) + 150;
+  const stable = await runPerfAudit(page, { sampleFpsMs: 100, budgets: { maxLcpMs: budget } });
+  assert.equal(stable.timing.lcpMs, Math.round(early.time));
+  assert.equal(stable.passed, true);
+
+  const scheduledAt = await page.evaluate(() => {
+    setTimeout(() => {
+      const heading = document.createElement('h1');
+      heading.id = 'late';
+      heading.textContent = 'A considerably larger heading rendered later in the sample';
+      document.querySelector('main').append(heading);
+    }, 300);
+    return performance.now();
+  });
+  const audit = await runPerfAudit(page, { sampleFpsMs: 1200, budgets: { maxLcpMs: budget } });
+  const late = await page.evaluate(readLatest);
+  assert.equal(late.id, 'late');
+  assert.ok(late.size > early.size);
+  assert.ok(late.time > budget && late.time >= scheduledAt + 250);
+  assert.ok(late.time < scheduledAt + 1200, 'the later paint must actually occur inside the sample');
+  assert.equal(audit.timing.lcpMs, Math.round(late.time));
+  assert.equal(audit.timing.lcpElement, '#late');
+  assert.equal(audit.passed, false);
+  assert.ok(audit.violations.some(v => v.startsWith('LCP ') && v.includes('exceeded budget')));
 });

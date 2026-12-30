@@ -115,11 +115,30 @@ export async function runPerfAudit(
 
   try {
     const measured = await page.evaluate(async (fpsMs) => {
+      // Sample rAF FPS & dropped frames (> 33.4ms = missed 30fps+ frame, > 20ms = jank at 60fps)
+      const deltas: number[] = [];
+      let last = performance.now();
+      const end = last + fpsMs;
+      await new Promise<void>(resolve => {
+        const tick = (now: number) => {
+          deltas.push(now - last);
+          last = now;
+          if (now >= end) { resolve(); return; }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      const sorted = [...deltas].sort((a, b) => a - b);
+      const mean = deltas.length ? deltas.reduce((s, v) => s + v, 0) / deltas.length : 0;
+      const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? mean;
+      const droppedFrames = deltas.filter(d => d > 24).length;
+
       const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
       const paints = performance.getEntriesByType('paint');
       const fcp = paints.find(p => p.name === 'first-contentful-paint');
 
-      // Collect buffered LCP / CLS / LongTask entries when supported
+      // Collect browser timings and buffered vitals at the end of the sample,
+      // including entries that arrived while rAF was being measured.
       let lcpMs: number | undefined;
       let lcpElement: string | undefined;
       const layoutShifts: Array<{ startTime: number; value: number }> = [];
@@ -137,9 +156,9 @@ export async function runPerfAudit(
       collectBuffered('largest-contentful-paint', (e) => {
         const entry = e as PerformanceEntry & { element?: Element };
         lcpMs = Math.round(entry.startTime);
-        if (entry.element) {
-          lcpElement = entry.element.id ? `#${entry.element.id}` : entry.element.tagName.toLowerCase();
-        }
+        lcpElement = entry.element
+          ? (entry.element.id ? `#${entry.element.id}` : entry.element.tagName.toLowerCase())
+          : undefined;
       });
       collectBuffered('layout-shift', (e) => {
         const entry = e as PerformanceEntry & { value?: number; hadRecentInput?: boolean };
@@ -168,24 +187,6 @@ export async function runPerfAudit(
         prevStart = shift.startTime;
         if (sessionValue > cls) cls = sessionValue;
       }
-
-      // Sample rAF FPS & dropped frames (> 33.4ms = missed 30fps+ frame, > 20ms = jank at 60fps)
-      const deltas: number[] = [];
-      let last = performance.now();
-      const end = last + fpsMs;
-      await new Promise<void>(resolve => {
-        const tick = (now: number) => {
-          deltas.push(now - last);
-          last = now;
-          if (now >= end) { resolve(); return; }
-          requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
-      });
-      const sorted = [...deltas].sort((a, b) => a - b);
-      const mean = deltas.length ? deltas.reduce((s, v) => s + v, 0) / deltas.length : 0;
-      const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? mean;
-      const droppedFrames = deltas.filter(d => d > 24).length;
 
       // Resource breakdown (preserve 0 transferSize for cached same-origin assets; separate opaque cross-origin entries)
       const resEntries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
