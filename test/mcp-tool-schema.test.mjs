@@ -6,6 +6,7 @@ import { executeCommand, parseCommand } from '../dist/commands.js';
 import { JevBrowser } from '../dist/index.js';
 import { createMcpServer } from '../dist/mcp.js';
 import { fixtureBrowser } from './helpers.mjs';
+import { findUndescribedSchemaProperties } from '../scripts/rails/architecture-checks.mjs';
 
 async function connect(t, core, options = { toolProfile: 'full', vision: true }) {
   const state = { starts: 0 };
@@ -22,36 +23,7 @@ function* nodes(schema) {
   for (const value of Object.values(schema)) yield* Array.isArray(value) ? value.flatMap(item => [...nodes(item)]) : nodes(value);
 }
 function findUndescribedProperties(rootPath, schema) {
-  const undescribed = [];
-  const walk = (node, currentPath) => {
-    if (!node || typeof node !== 'object') return;
-    if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
-      for (const [key, propSchema] of Object.entries(node.properties)) {
-        const propPath = `${currentPath}.${key}`;
-        if (!propSchema || typeof propSchema !== 'object' || typeof propSchema.description !== 'string' || !propSchema.description.trim()) {
-          undescribed.push(propPath);
-        }
-        walk(propSchema, propPath);
-      }
-    }
-    if (node.items && typeof node.items === 'object') {
-      if (Array.isArray(node.items)) {
-        for (const [index, itemSchema] of node.items.entries()) walk(itemSchema, `${currentPath}[${index}]`);
-      } else {
-        walk(node.items, `${currentPath}[]`);
-      }
-    }
-    if (node.additionalProperties && typeof node.additionalProperties === 'object' && !Array.isArray(node.additionalProperties)) {
-      walk(node.additionalProperties, `${currentPath}.*`);
-    }
-    for (const combinator of ['anyOf', 'oneOf', 'allOf']) {
-      if (Array.isArray(node[combinator])) {
-        for (const [index, branch] of node[combinator].entries()) walk(branch, `${currentPath}.${combinator}[${index}]`);
-      }
-    }
-  };
-  walk(schema, rootPath);
-  return undescribed;
+  return findUndescribedSchemaProperties(rootPath, schema);
 }
 
 test('MCP tool fields are recursively described across all 60 tools without top-level combinators', async t => {
@@ -64,6 +36,9 @@ test('MCP tool fields are recursively described across all 60 tools without top-
     for (const key of ['oneOf', 'anyOf', 'allOf']) assert.equal(tool.inputSchema[key], undefined, `${tool.name} must not use top-level ${key}`);
     undescribed.push(...findUndescribedProperties(tool.name, tool.inputSchema));
   }
+  assert.deepEqual(findUndescribedSchemaProperties('synthetic', { type: 'object', properties: { pair: { description: 'Pair', type: 'array', prefixItems: [{ type: 'object', properties: { amount: { type: 'number' } } }] } } }), ['synthetic.pair[0].amount']);
+  assert.deepEqual(findUndescribedSchemaProperties('synthetic', { type: 'object', properties: { ref: { description: 'Reference.', $ref: '#/$defs/entry' } }, $defs: { entry: { type: 'object', properties: { amount: { type: 'number' }, ok: { type: 'string', description: 'Described.' } } } } }), ['synthetic.ref.amount']);
+  assert.deepEqual(findUndescribedSchemaProperties('synthetic', { type: 'object', properties: { pair: { description: 'Pair', type: 'array', prefixItems: [{ type: 'object', properties: { amount: { type: 'number', description: 'Amount.' } } }] }, ref: { description: 'Reference.', $ref: '#/$defs/entry' } }, $defs: { entry: { type: 'object', properties: { amount: { type: 'number', description: 'Amount.' } } } } }), []);
   assert.deepEqual(undescribed, []);
   for (const name of ['instruction', 'planId']) assert.match(schema('browser_act').properties[name].description, /exactly one of instruction or planId/);
   for (const name of ['fields', 'schema']) assert.match(schema('browser_extract').properties[name].description, /exactly one of fields or schema/);
@@ -99,6 +74,12 @@ test('goto, navigate, and tabs validate URLs consistently and assert rejects mis
     { command: 'navigate', url: 'not-a-url' },
     { command: 'tabs', action: 'new', url: '' },
     { command: 'tabs', action: 'new', url: 'not-a-url' },
+    { command: 'tabs', action: 'close', url: 'https://example.com/other' },
+    { command: 'tabs', action: 'new', index: 1 },
+    { command: 'tabs', action: 'list', index: 1 },
+    { command: 'tabs', action: 'list', url: 'https://example.com/' },
+    { command: 'tabs', action: 'select', url: 'https://example.com/' },
+    { command: 'tabs', action: 'close', index: 1, url: 'https://example.com/' },
     { command: 'assert', target: '#x', property: 'count', expected: '3' },
     { command: 'assert', target: '#x', property: 'count', expected: -1 },
     { command: 'assert', target: '#x', property: 'count', expected: 1.5 },
@@ -117,6 +98,10 @@ test('goto, navigate, and tabs validate URLs consistently and assert rejects mis
   for (const valid of [
     { command: 'tabs', action: 'new' },
     { command: 'tabs', action: 'new', url: 'https://example.com/' },
+    { command: 'tabs', action: 'close' },
+    { command: 'tabs', action: 'close', index: 0 },
+    { command: 'tabs', action: 'list' },
+    { command: 'tabs', action: 'select', index: 0 },
     { command: 'navigate', url: 'https://example.com/' },
     { command: 'assert', target: '#x', property: 'count', expected: 0 },
     { command: 'assert', target: '#x', property: 'visible' },
@@ -192,6 +177,12 @@ test('executeCommand forwards timeoutMs for all 7 single commands and enforces b
   }));
   assert.equal(batchRes.status, 'complete');
   assert.ok(capturedBatchStepTimeout > 0 && capturedBatchStepTimeout <= 150, `expected clamped step timeout <= 150, got ${capturedBatchStepTimeout}`);
+  const slowStub = { screenOnly: false, close: async () => { await new Promise(resolve => setTimeout(resolve, 200)); } };
+  const slowBatch = await executeCommand(slowStub, parseCommand({ command: 'batch_execute', timeoutMs: 50, steps: [{ command: 'close', args: {} }] }));
+  assert.equal(slowBatch.aborted, true);
+  assert.equal(slowBatch.status, 'partial');
+  assert.equal(slowBatch.abortReason?.code, 'TIMEOUT');
+  assert.equal(slowBatch.succeeded, 1);
 });
 
 test('overlapping MCP calls share lazy startup and a timed-out call never executes late', async t => {
