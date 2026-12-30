@@ -286,12 +286,12 @@ export class OpenAIDecisionEngine implements DecisionEngine {
         }
         const parsedPayload = extractJSON(content);
         const compactAnswers = parseAnswers(parsedPayload, compact);
-        const inputTokens = typeof record.usage?.prompt_tokens === 'number' ? record.usage.prompt_tokens : 0;
-        const outputTokens = typeof record.usage?.completion_tokens === 'number' ? record.usage.completion_tokens : 0;
+        const usage = record.usage;
+        const reported = !!usage && (typeof usage.prompt_tokens === 'number' || typeof usage.completion_tokens === 'number');
         return finalize({
           answers: compactAnswers,
           model: typeof record.model === 'string' && record.model ? record.model : this.model,
-          usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+          ...(reported ? { usage: { input_tokens: typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0, output_tokens: typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0 } } : {}),
           elapsedMs: performance.now() - start,
         });
       } catch (error) {

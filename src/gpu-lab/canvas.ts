@@ -166,7 +166,15 @@ async function inspectSelectedCanvas(page: Page, options: CanvasInspectOptions, 
         ctx.drawImage(target, 0, 0, 32, 32);
         const data = ctx.getImageData(0, 0, 32, 32).data;
         const total = 32 * 32;
-        const r0 = data[0]!, g0 = data[1]!, b0 = data[2]!;
+        const counts = new Map<string, { r: number; g: number; b: number; count: number }>();
+        for (let i = 0; i < total; i++) {
+          const key = `${data[i * 4]!},${data[i * 4 + 1]!},${data[i * 4 + 2]!}`;
+          const entry = counts.get(key) ?? { r: data[i * 4]!, g: data[i * 4 + 1]!, b: data[i * 4 + 2]!, count: 0 };
+          entry.count++;
+          counts.set(key, entry);
+        }
+        const dominant = [...counts.values()].sort((a, b) => b.count - a.count)[0]!;
+        const { r: r0, g: g0, b: b0 } = dominant;
         let diffFromFirst = 0;
         let lumSum = 0;
         let centerDiff = 0;

@@ -61,7 +61,7 @@ export function normalizeURLForCache(rawURL: string, options: CacheNormalizeOpti
   }
 }
 
-export function normalizeTextForCache(text: string, options: CacheNormalizeOptions = {}): string {
+export function normalizeTextForCache(text: string, options: CacheNormalizeOptions = {}, preserveDates = false): string {
   const { normalizePorts = true, normalizeUUIDs = true, normalizeTokens = true, normalizeDates = true, extraNormalizers } = options;
   let out = text;
   if (normalizePorts) out = out.replace(LOCALHOST_PORT_RE, '$1:<port>');
@@ -74,7 +74,7 @@ export function normalizeTextForCache(text: string, options: CacheNormalizeOptio
     out = out.replace(ULID_RE, '<ulid>');
   }
   if (normalizeTokens) out = out.replace(LONG_HEX_RE, '<token>');
-  if (normalizeDates) {
+  if (normalizeDates && !preserveDates) {
     out = out.replace(ISO_TS_RE, '<timestamp>');
     out = out.replace(DATE_RE, '<date>');
     out = out.replace(JP_DATE_RE, '<date>');
@@ -86,19 +86,20 @@ export function normalizeTextForCache(text: string, options: CacheNormalizeOptio
   return out;
 }
 
-export function normalizeValueForCache(value: unknown, options: CacheNormalizeOptions = {}, keyName?: string): unknown {
+export function normalizeValueForCache(value: unknown, options: CacheNormalizeOptions = {}, keyName?: string, preserveDates = false): unknown {
+  const preserve = preserveDates || keyName === 'instructions' || keyName === 'criteria';
   if (typeof value === 'string') {
     if (keyName === 'url' || keyName === 'href' || /^https?:\/\//i.test(value)) {
       return normalizeURLForCache(value, options);
     }
-    return normalizeTextForCache(value, options);
+    return normalizeTextForCache(value, options, preserve);
   }
-  if (Array.isArray(value)) return value.map(item => normalizeValueForCache(item, options));
+  if (Array.isArray(value)) return value.map(item => normalizeValueForCache(item, options, keyName, preserve));
   if (value && typeof value === 'object') {
     const entries = Object.entries(value as Record<string, unknown>)
       .filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => [k, normalizeValueForCache(v, options, k)]);
+      .map(([k, v]) => [k, normalizeValueForCache(v, options, k, preserve)]);
     return Object.fromEntries(entries);
   }
   return value;
