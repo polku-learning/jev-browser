@@ -4,6 +4,7 @@ import type { ElementHandle, Frame, Locator, Page, Route } from 'playwright-core
 import { BrowserError } from './errors.js';
 import { clickOrActivateHiddenCheckable, setCheckedOrActivateHiddenCheckable } from './checkable-activation.js';
 import { normalizeEditableText } from './editable-text.js';
+import { frameHasVisibleText, frameMatchesTarget } from './frame-visibility.js';
 import { publicURL } from './observation.js';
 import { BrowserEvents } from './browser-events.js';
 import type { ParsedNativeCommand } from './native-schemas.js';
@@ -24,8 +25,6 @@ async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: 
     } finally { race.abort(); }
   }
 }
-const detachedFrameError = /Frame (?:was|has been) detached|Execution context was destroyed/;
-
 function attachedFrames(page: Page): Frame[] {
   return page.frames().filter(frame => !frame.isDetached());
 }
@@ -70,34 +69,6 @@ async function waitForCondition(
     }
     const interval = [50, 100, 150][attempt] ?? 250;
     await delay(Math.min(interval, left), undefined, { signal });
-  }
-}
-
-async function frameHasVisibleText(frame: Frame, text: string): Promise<boolean> {
-  if (frame.isDetached()) return false;
-  try {
-    for (const match of await frame.getByText(text, { exact: false }).all()) {
-      if (await match.isVisible()) return true;
-    }
-    return false;
-  } catch (error) {
-    if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
-    throw error;
-  }
-}
-
-async function frameMatchesTarget(frame: Frame, selector: string, state: 'attached' | 'detached' | 'visible' | 'hidden'): Promise<boolean> {
-  if (frame.isDetached()) return false;
-  try {
-    const locator = frame.locator(selector);
-    const count = await locator.count();
-    if (state === 'attached' || state === 'detached') return count > 0;
-    if (count === 0) return false;
-    for (const match of await locator.all()) if (await match.isVisible()) return true;
-    return false;
-  } catch (error) {
-    if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
-    throw error;
   }
 }
 
