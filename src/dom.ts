@@ -1,6 +1,6 @@
 // Bundled once for evaluation in a frame. It contains no model-generated code.
 import { computeAccessibleName, getRole } from 'dom-accessibility-api';
-import { controlVisible, normalizeText as normalize, visible, visibleText } from './dom-visibility.js';
+import { controlVisible, normalizeText as normalize, visible, visibleText, withinSemanticRoots } from './dom-visibility.js';
 import { normalizeEditableText } from './editable-text.js';
 
 const isEditable = (el: Element): el is HTMLElement => el instanceof HTMLElement && el.isContentEditable;
@@ -282,14 +282,7 @@ export function readLocatorValue(el: Element, args: {property:string;attribute?:
   return {error:'INVALID_ARGUMENT'};
 }
 
-export function withinSemanticRoots(el:Element,roots:Element[]):boolean {
-  let node:Element|null=el;
-  while(node){
-    if(roots.some(root=>root===node||root.contains(node)))return true;
-    const root=node.getRootNode();node=root instanceof ShadowRoot?root.host:null;
-  }
-  return false;
-}
+export { withinSemanticRoots } from './dom-visibility.js';
 
 export {
   diagnoseFrame,

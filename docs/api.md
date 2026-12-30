@@ -34,7 +34,7 @@ Cloudflare Workers / Agents: `import { launchBrowserRun, attachBrowserRunPage } 
 | `findElements(query?, options?)` | `FindElementsResult`; live snapshot refs filtered by role, text, tag, fieldName, inputType or disabled; no Jev call |
 | `takeScreenshot(request?, options?)` | Viewport/full-page/element PNG or JPEG capture with optional Set-of-Marks (`annotate`), JPEG `quality`, and conditional `ifChanged` |
 | `readPage(options?)` | `ReadPageResult`; clean main article/page text and headings without nav/footer/script noise |
-| `diagnose(options?)` | `DiagnoseResult`; single-call DOM, form, iframe, dialog, modal, heading, console-error and failed-request summary |
+| `diagnose(options?)` | `DiagnoseResult`; single-call DOM, form, iframe, dialog, modal, heading, console-error and failed-request summary. With `scope` or `exclude`, DOM counts, headings, modals and focus describe the captured region, with separate `pageWide` structural context; console/network telemetry remains page-wide. A replaced captured document or root fails with retryable `STALE_SNAPSHOT`. |
 | `webmcp(request, options?)` | `{supported, untrusted: true, tools?, result?}`; list or call page-registered `navigator.modelContext` tools (untrusted input) |
 | `gpuInfo(options?)` | `GpuInfoResult`; WebGPU/WebGL2 capabilities, adapter limits, software vs hardware renderer and storage quota |
 | `canvasInspect(options?)` | `CanvasInspectResult`; Three.js/WebGL/WebGPU blank-frame detection, rAF FPS/motion, shader errors, 0.5x bottleneck check and orbit sweep |

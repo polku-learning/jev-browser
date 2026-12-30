@@ -458,3 +458,26 @@ test('CLI `skills get` prints the bundled SKILL.md directly from the package', (
   assert.match(out, /# Jev Browser/);
   assert.match(out, /Fast CI & Hybrid 4-Tier Workflow/);
 });
+
+test('run report distinguishes known-empty input and checkpoint inventories from missing observations', () => {
+  const result = {
+    status: 'complete', reason: 'verified', steps: [],
+    verification: { source: 'caller', basis: 'condition', readback: [], unobserved: [] },
+  };
+  const meta = { generatedAt: '2026-12-30T00:00:00Z' };
+  const missing = renderRunReportHtml(result, meta);
+  const empty = renderRunReportHtml({ ...result, inputs: [], checkpoints: [] }, meta);
+  const present = renderRunReportHtml({
+    ...result,
+    inputs: [{ path: '/name', applied: true, readback: false }],
+    checkpoints: [{ id: 'checked', effectId: 'effect', verification: result.verification, inputPaths: ['/name'] }],
+  }, meta);
+  assert.match(missing, /Inputs: unavailable\./);
+  assert.match(missing, /Checkpoints: not provided\./);
+  assert.match(empty, /Inputs: none\./);
+  assert.match(empty, /Checkpoints: none recorded\./);
+  assert.doesNotMatch(empty, /Inputs: unavailable\./);
+  assert.match(present, /<code>\/name<\/code><\/td><td>yes<\/td><td>unobserved/);
+  assert.match(present, /Checkpoints \(1\)/);
+  assert.notEqual(missing, empty);
+});

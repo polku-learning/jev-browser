@@ -11,8 +11,8 @@ export function publicURL(value: string): string {
   return sanitizePublicUrl(value);
 }
 export interface ElementRef { frame: Frame; handle: ElementHandle<Element>; signature: string; info: ElementInfo }
-/** One observed frame: its document URL at capture time and, for a scoped capture, the roots that bounded it (owned by the capture). */
-export interface CapturedFrame { frame: Frame; rawURL: string; roots?: ElementHandle<Element>[] }
+/** One observed frame: its document runtime (borrowed), URL, and exact roots/exclusions (owned by the capture). */
+export interface CapturedFrame { frame: Frame; rawURL: string; runtimeHandle: DomRuntimeHandle; roots?: ElementHandle<Element>[]; excludedRoots?: ElementHandle<Element>[] }
 export interface Captured {
   /** The Page this observation belongs to. */
   page: Page;
@@ -121,13 +121,15 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       if (recordRoots) owned.push(...recordRoots);
       const excluded = options.exclude?.length ? (await Promise.all(options.exclude.map(selector => frame.locator(`css=${selector}`).elementHandles()))).flat() as ElementHandle<Element>[] : undefined;
       if (excluded) owned.push(...excluded);
-      const result = await withDomRuntime(
+      const { result, runtimeHandle } = await withDomRuntime(
         frame,
-        dom =>
-          dom.evaluateHandle(
+        async dom => ({
+          result: await dom.evaluateHandle(
             (runtime, args) => runtime.observe(args.options, args.roots, args.recordRoots, args.excluded),
             { options: frameOptions, roots, recordRoots, excluded },
           ),
+          runtimeHandle: dom,
+        }),
         options.signal,
       );
       owned.push(result);
@@ -149,7 +151,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       scopeFound ||= !!roots?.length;
       changeKeys[frameIndex] = observed.changeKey;
       // A frame where the scope matched nothing yet is watched whole, so the scope appearing there still counts as progress.
-      frames.set(frameIndex, { frame, rawURL: frameURL, ...(roots?.length ? { roots } : {}) });
+      frames.set(frameIndex, { frame, rawURL: frameURL, runtimeHandle, ...(roots?.length ? { roots } : {}), ...(excluded?.length ? { excludedRoots: excluded } : {}) });
       data.busy ||= observed.busy;
       for (const [index, handle] of properties) {
         owned.push(handle);

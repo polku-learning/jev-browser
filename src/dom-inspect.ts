@@ -6,6 +6,7 @@ import {
   isVisuallyHiddenBox,
   normalizeText,
   parentAcrossShadow,
+  withinSemanticRoots,
 } from './dom-visibility.js';
 
 const NON_CONTENT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'IFRAME']);
@@ -132,7 +133,7 @@ function selectReadRoot(): Element | null {
 }
 
 /** Extract visible text from an element across open ShadowRoot and <slot> projections. */
-function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TAGS): string {
+function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TAGS, excludedRoots?: Element[]): string {
   const parts: string[] = [];
   const visited = new Set<Node>();
   const walk = (node: Node, parentVisible = true): void => {
@@ -146,7 +147,7 @@ function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TA
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as Element;
-    if (skipTags.has(el.tagName)) return;
+    if (skipTags.has(el.tagName) || (excludedRoots?.length && withinSemanticRoots(el, excludedRoots))) return;
     const style = window.getComputedStyle(el);
     if (isSubtreeHidden(el, style)) return;
     const selfVisible = isElementVisible(style);
@@ -206,7 +207,7 @@ export function readFrameContent(): FrameContentResult {
   };
 }
 
-export function diagnoseFrame(): FrameDiagnosticsResult {
+export function diagnoseFrame(scopedRoots?: Element[], excludedRoots?: Element[]): FrameDiagnosticsResult {
   let forms = 0;
   let inputs = 0;
   let buttons = 0;
@@ -217,45 +218,46 @@ export function diagnoseFrame(): FrameDiagnosticsResult {
   const headings: string[] = [];
   const visited = new Set<Element>();
 
-  const walkElements = (node: ParentNode): void => {
-    for (const child of Array.from(node.children)) {
-      if (visited.has(child)) continue;
-      visited.add(child);
-      if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE' || child.tagName === 'NOSCRIPT' || child.tagName === 'TEMPLATE') {
-        continue;
+  const walkElement = (child: Element): void => {
+    if (visited.has(child) || (excludedRoots?.length && withinSemanticRoots(child, excludedRoots))) return;
+    visited.add(child);
+    if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE' || child.tagName === 'NOSCRIPT' || child.tagName === 'TEMPLATE') return;
+    if (child.tagName === 'FORM') forms++;
+    if (child.matches('input, textarea, select')) inputs++;
+    if (child.matches('button, [role=button], input[type=submit], input[type=button]')) buttons++;
+    if (child.matches('a[href]')) links++;
+    if (child.tagName === 'IFRAME') iframes++;
+    if (
+      child.matches('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]') &&
+      !isHiddenInComposedAncestry(child)
+    ) {
+      dialogs++;
+      if (modals.length < 5) {
+        const label = normalizeText(child.getAttribute('aria-label') || composedText(child, NON_CONTENT_TAGS, excludedRoots) || (excludedRoots?.length ? '' : child.textContent)).slice(0, 140);
+        if (label) modals.push(label);
       }
-      if (child.tagName === 'FORM') forms++;
-      if (child.matches('input, textarea, select')) inputs++;
-      if (child.matches('button, [role=button], input[type=submit], input[type=button]')) buttons++;
-      if (child.matches('a[href]')) links++;
-      if (child.tagName === 'IFRAME') iframes++;
-      if (
-        child.matches('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]') &&
-        !isHiddenInComposedAncestry(child)
-      ) {
-        dialogs++;
-        if (modals.length < 5) {
-          const label = normalizeText(child.getAttribute('aria-label') || composedText(child) || child.textContent).slice(0, 140);
-          if (label) modals.push(label);
-        }
-      }
-      if (headings.length < 10 && TOP_HEADING_TAG_RE.test(child.tagName) && !isHiddenInComposedAncestry(child)) {
-        const headingText = composedText(child);
-        if (headingText) headings.push(headingText);
-      }
-      if (child.shadowRoot) walkElements(child.shadowRoot);
-      walkElements(child);
     }
+    if (headings.length < 10 && TOP_HEADING_TAG_RE.test(child.tagName) && !isHiddenInComposedAncestry(child)) {
+      const headingText = composedText(child, NON_CONTENT_TAGS, excludedRoots);
+      if (headingText) headings.push(headingText);
+    }
+    if (child.shadowRoot) walkElements(child.shadowRoot);
+    walkElements(child);
+  };
+  const walkElements = (node: ParentNode): void => {
+    for (const child of Array.from(node.children)) walkElement(child);
   };
 
-  if (document.documentElement) walkElements(document.documentElement);
+  if (scopedRoots !== undefined) {
+    for (const root of scopedRoots) walkElement(root);
+  } else if (document.documentElement) walkElements(document.documentElement);
 
   let ae: Element | null = document.activeElement;
   while (ae?.shadowRoot?.activeElement) {
     ae = ae.shadowRoot.activeElement;
   }
   const activeElement: FrameActiveElement | null =
-    ae && ae !== document.body && ae !== document.documentElement
+    ae && ae !== document.body && ae !== document.documentElement && ((scopedRoots === undefined && !excludedRoots?.length) || visited.has(ae))
       ? {
           tag: ae.tagName.toLowerCase(),
           id: ae.id || '',
