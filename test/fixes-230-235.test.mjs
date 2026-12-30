@@ -100,3 +100,20 @@ test('230 scoped and whole snapshot include visible busy regions inside open Sha
   assert.equal(whole.busy,true);
   await core.close();
 });
+
+test('230 snapshot keeps visible busy region after output scan cap and clears it (#230)', async()=>{
+  const page=await (await browser.newContext()).newPage();
+  await page.setContent('<main id="work">'+'<span></span>'.repeat(6100)+'<section id="busy" aria-busy="true"><button>Loading</button></section></main>');
+  const core=new sdk.JevBrowser({page});
+  const whole=await core.snapshot();
+  const capped=await core.snapshot({maxElements:1,maxTexts:1});
+  const scoped=await core.snapshot({scope:'#work'});
+  assert.equal(whole.truncatedElements,true);
+  assert.equal(whole.busy,true);
+  assert.equal(capped.busy,true);
+  assert.equal(scoped.busy,true);
+  await page.evaluate(()=>document.getElementById('busy').setAttribute('aria-busy','false'));
+  assert.equal((await core.snapshot()).busy,false);
+  assert.equal((await core.snapshot({scope:'#work'})).busy,false);
+  await core.close();
+});
