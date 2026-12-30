@@ -21,28 +21,62 @@ interface NodeSqliteModule {
 }
 
 const SQLITE_EXT_RE = /\.(?:sqlite3?|db)$/i;
+const WAL_BUSY_TIMEOUT_MS = 5000;
 
-/** Returns true when a file path uses a SQLite extension (.sqlite, .sqlite3, .db). */
 export const isSqlitePath = (filePath: string): boolean => SQLITE_EXT_RE.test(filePath.trim());
+
+function isSqliteBusyError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const err = error as { errcode?: unknown; code?: unknown; message?: unknown };
+  if (typeof err.errcode === 'number') return (err.errcode & 0xff) === 5;
+  return err.code === 'ERR_SQLITE_ERROR' && typeof err.message === 'string' && /database is locked/i.test(err.message);
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolve => { setTimeout(resolve, ms); });
+}
+
+async function enableWalMode(db: SqliteDatabase, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let delayMs = 10;
+  for (;;) {
+    const remaining = Math.max(0, deadline - Date.now());
+    db.exec(`PRAGMA busy_timeout = ${remaining};`);
+    try {
+      const row = db.prepare('PRAGMA journal_mode').get();
+      if (String(row?.journal_mode ?? '').toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode = WAL;');
+      }
+      break;
+    } catch (error) {
+      if (!isSqliteBusyError(error)) throw error;
+      const left = deadline - Date.now();
+      if (left <= 0) throw error;
+      await sleepMs(Math.min(left, delayMs));
+      delayMs = Math.min(delayMs * 2, 100);
+    }
+  }
+  db.exec(`PRAGMA busy_timeout = ${timeoutMs};`);
+  db.exec('PRAGMA synchronous = NORMAL;');
+}
 
 async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
   if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
   const sqlite = await import('node:sqlite') as unknown as NodeSqliteModule;
   const db = new sqlite.DatabaseSync(filePath);
   try {
-    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec(`PRAGMA busy_timeout = ${WAL_BUSY_TIMEOUT_MS};`);
     if (filePath !== ':memory:') {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      await enableWalMode(db, WAL_BUSY_TIMEOUT_MS);
       hardenFilePermissionsSync(filePath);
     }
     return db;
   } catch (error) {
-    try { db.close(); } catch { /* best effort */ }
+    try { db.close(); } catch {}
     throw error;
   }
 }
 
-/** Owns admission, retryable lazy initialization and the single terminal teardown. */
 class SqliteStoreLifecycle<H extends { db: SqliteDatabase }> {
   private handlePromise?: Promise<H>;
   private closing?: Promise<void>;
@@ -58,7 +92,7 @@ class SqliteStoreLifecycle<H extends { db: SqliteDatabase }> {
     if (!this.handlePromise) {
       const pending = openWalDatabase(this.filePath).then(db => {
         try { return this.prepare(db); } catch (error) {
-          try { db.close(); } catch { /* best effort */ }
+          try { db.close(); } catch {}
           throw error;
         }
       });
@@ -82,8 +116,6 @@ class SqliteStoreLifecycle<H extends { db: SqliteDatabase }> {
 
   close(): Promise<void> {
     this.closing ??= (async () => {
-      // Operations admitted before close may still be awaiting initialization.
-      // Do not finalize their prepared statements until all have settled.
       await Promise.allSettled(this.operations);
       const handle = await this.handlePromise?.catch(() => undefined);
       this.handlePromise = undefined;
@@ -111,10 +143,6 @@ interface TrajectoryStoreHandle {
   pruneStmt: SqliteStatement;
 }
 
-/**
- * ACID, multi-process-safe decision cache backed by Node.js built-in `node:sqlite` (WAL mode).
- * Zero external dependencies; safe for parallel Playwright CI workers sharing one cache file.
- */
 export class SqliteDecisionCache implements DecisionCacheStore {
   private readonly lifecycle: SqliteStoreLifecycle<DecisionCacheHandle>;
   private sidecarsHardened: boolean;
@@ -161,7 +189,6 @@ export class SqliteDecisionCache implements DecisionCacheStore {
     });
   }
 
-  /** Remove cache entries older than `maxAgeMs` milliseconds. Returns deleted row count. */
   prune(maxAgeMs: number): Promise<number> {
     return this.lifecycle.run(({ pruneStmt }) => {
       const cutoff = Date.now() - Math.max(0, maxAgeMs);
@@ -175,10 +202,6 @@ export class SqliteDecisionCache implements DecisionCacheStore {
   }
 }
 
-/**
- * ACID, multi-process-safe semantic trajectory store backed by Node.js built-in `node:sqlite` (WAL mode).
- * Zero external dependencies; safe for parallel Playwright CI workers recording & replaying simultaneously.
- */
 export class SqliteTrajectoryStore implements TrajectoryStore {
   private readonly lifecycle: SqliteStoreLifecycle<TrajectoryStoreHandle>;
   private sidecarsHardened: boolean;
@@ -226,7 +249,7 @@ export class SqliteTrajectoryStore implements TrajectoryStore {
       const out: TrajectoryRecord[] = [];
       for (const row of rows) {
         if (typeof row.payload !== 'string') continue;
-        try { out.push(JSON.parse(row.payload) as TrajectoryRecord); } catch { /* ignore corrupt */ }
+        try { out.push(JSON.parse(row.payload) as TrajectoryRecord); } catch {}
       }
       return out;
     });
@@ -243,7 +266,6 @@ export class SqliteTrajectoryStore implements TrajectoryStore {
     });
   }
 
-  /** Remove trajectory entries older than `maxAgeMs` milliseconds. Returns deleted row count. */
   prune(maxAgeMs: number): Promise<number> {
     return this.lifecycle.run(({ pruneStmt }) => {
       const cutoff = Date.now() - Math.max(0, maxAgeMs);

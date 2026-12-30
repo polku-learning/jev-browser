@@ -6,12 +6,14 @@ import { JevBrowser, renderRunReportHtml, runPerfAudit } from '../dist/index.js'
 
 // Run the actual browser evaluation with independent, deterministic platform timing records.
 class FixturePage extends EventEmitter {
-  constructor({ navigation, lcp, duringSample, failureDuringSample = false } = {}) {
+  constructor({ navigation, lcp, duringSample, failureDuringSample = false, supportedEntryTypes, unsupportedTypes = [] } = {}) {
     super();
     this.navigation = navigation;
     this.lcp = lcp;
     this.duringSample = duringSample;
     this.failureDuringSample = failureDuringSample;
+    this.supportedEntryTypes = supportedEntryTypes;
+    this.unsupportedTypes = new Set(unsupportedTypes);
     this.failed = false;
     this.ctx = new EventEmitter();
     this.ctx.pages = () => [this];
@@ -48,15 +50,19 @@ class FixturePage extends EventEmitter {
         }
         callback(now);
       }),
-      PerformanceObserver: class {
-        observe({ type }) {
-          if (type === 'largest-contentful-paint' && page.lcp === undefined
-            && !page.duringSample?.entries[type]) throw new Error('Unsupported observation');
-          this.type = type;
-        }
-        takeRecords() { return entries[this.type]; }
-        disconnect() {}
-      },
+      PerformanceObserver: Object.assign(
+        class {
+          observe({ type }) {
+            if (page.unsupportedTypes.has(type)) throw new Error('Unsupported observation');
+            if (type === 'largest-contentful-paint' && page.lcp === undefined
+              && !page.duringSample?.entries[type]) throw new Error('Unsupported observation');
+            this.type = type;
+          }
+          takeRecords() { return entries[this.type]; }
+          disconnect() {}
+        },
+        page.supportedEntryTypes !== undefined ? { supportedEntryTypes: page.supportedEntryTypes } : {},
+      ),
     });
     return vm.runInContext(`(${fn.toString()})(${JSON.stringify(arg)})`, context);
   }
@@ -205,4 +211,84 @@ test('standalone perfAudit preserves supplied health counts and detail caps', as
   assert.equal(result.health.failedRequests.length, 30);
   assert.equal(result.health.consoleErrorCount, 35);
   assert.equal(result.health.consoleErrors.length, 30);
+});
+
+test('perfAudit omits unsupported CLS and Long Tasks, keeps supported zero, and avoids false baseline improvement (#301)', async () => {
+  const unsupportedSilent = await runPerfAudit(
+    new FixturePage({ navigation: nav(50), lcp: 400, supportedEntryTypes: ['largest-contentful-paint'] }),
+    { sampleFpsMs: 100 },
+  );
+  assert.equal(unsupportedSilent.passed, true);
+  assert.equal(unsupportedSilent.timing.cls, undefined);
+  assert.equal(unsupportedSilent.timing.longTaskCount, undefined);
+  assert.equal(unsupportedSilent.timing.longTaskTotalMs, undefined);
+  assert.equal('cls' in unsupportedSilent.timing, false);
+  assert.equal('longTaskCount' in unsupportedSilent.timing, false);
+  assert.equal('longTaskTotalMs' in unsupportedSilent.timing, false);
+
+  const unsupportedThrow = await runPerfAudit(
+    new FixturePage({ navigation: nav(50), lcp: 400, unsupportedTypes: ['layout-shift', 'longtask'] }),
+    { sampleFpsMs: 100 },
+  );
+  assert.equal(unsupportedThrow.passed, true);
+  assert.equal(unsupportedThrow.timing.cls, undefined);
+  assert.equal(unsupportedThrow.timing.longTaskCount, undefined);
+  assert.equal(unsupportedThrow.timing.longTaskTotalMs, undefined);
+
+  const supportedEmpty = await runPerfAudit(
+    new FixturePage({ navigation: nav(50), lcp: 400, supportedEntryTypes: ['largest-contentful-paint', 'layout-shift', 'longtask'] }),
+    { sampleFpsMs: 100 },
+  );
+  assert.equal(supportedEmpty.timing.cls, 0);
+  assert.equal(supportedEmpty.timing.longTaskCount, 0);
+  assert.equal(supportedEmpty.timing.longTaskTotalMs, 0);
+
+  const observedPositive = await runPerfAudit(
+    new FixturePage({
+      navigation: nav(50),
+      lcp: 400,
+      supportedEntryTypes: ['largest-contentful-paint', 'layout-shift', 'longtask'],
+      duringSample: {
+        at: 32,
+        entries: {
+          'layout-shift': [{ startTime: 32, value: 0.15, hadRecentInput: false }],
+          longtask: [{ startTime: 32, duration: 75 }],
+        },
+      },
+    }),
+    { sampleFpsMs: 100 },
+  );
+  assert.equal(observedPositive.timing.cls, 0.15);
+  assert.equal(observedPositive.timing.longTaskCount, 1);
+  assert.equal(observedPositive.timing.longTaskTotalMs, 75);
+
+  const prevObservedCurUnsupported = await runPerfAudit(
+    new FixturePage({ navigation: nav(50), lcp: 400, supportedEntryTypes: ['largest-contentful-paint'] }),
+    { sampleFpsMs: 100, compareBaseline: true },
+    observedPositive,
+  );
+  assert.equal(prevObservedCurUnsupported.diff.clsDelta, undefined);
+  assert.equal('clsDelta' in prevObservedCurUnsupported.diff, false);
+  assert.equal(prevObservedCurUnsupported.diff.verdict, 'unchanged');
+
+  const prevUnsupportedCurObserved = await runPerfAudit(
+    new FixturePage({
+      navigation: nav(50),
+      lcp: 400,
+      supportedEntryTypes: ['largest-contentful-paint', 'layout-shift', 'longtask'],
+      duringSample: { at: 32, entries: { 'layout-shift': [{ startTime: 32, value: 0.15, hadRecentInput: false }] } },
+    }),
+    { sampleFpsMs: 100, compareBaseline: true },
+    unsupportedSilent,
+  );
+  assert.equal(prevUnsupportedCurObserved.diff.clsDelta, undefined);
+  assert.equal(prevUnsupportedCurObserved.diff.verdict, 'unchanged');
+
+  const genuineImprovement = await runPerfAudit(
+    new FixturePage({ navigation: nav(50), lcp: 400, supportedEntryTypes: ['largest-contentful-paint', 'layout-shift', 'longtask'] }),
+    { sampleFpsMs: 100, compareBaseline: true },
+    observedPositive,
+  );
+  assert.equal(genuineImprovement.diff.clsDelta, -0.15);
+  assert.equal(genuineImprovement.diff.verdict, 'improved');
 });

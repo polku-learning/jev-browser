@@ -21,7 +21,7 @@ import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOp
 import { chooseActionOp, executeActOp, executeNativeOp } from './browser/action-execution.js';
 import { releaseContinuationPages, storeContinuation } from './browser/continuations.js';
 import { resumeGoalOp, runGoalOp } from './browser/goal-runner.js';
-import { acquirePageLease, assertPageLeaseOwner, captureSnapshotOp, createActionHost, createGoalHost, createScreenHost, createSemanticHost, extractStructuredOp, hasPageLease, isExternalPage, markExternalPage, releasePageLeases, resolveNativeTarget, withScopedRef, type BrowserHostAdapterSource } from './browser/hosts.js';
+import { acquirePageLease, assertFixedPageUnchanged, assertPageLeaseOwner, captureSnapshotOp, createActionHost, createGoalHost, createScreenHost, createSemanticHost, extractStructuredOp, hasPageLease, isExternalPage, markExternalPage, releasePageLeases, resolveNativeTarget, withScopedRef, type BrowserHostAdapterSource } from './browser/hosts.js';
 import { getManagedContextPolicy, hasNetworkOrGpuPolicy, installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
 import { getNodeRuntime, requireNodeRuntime, type LaunchCoreMeta } from './browser/runtime-adapters.js';
 import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
@@ -126,6 +126,7 @@ export class JevBrowser {
       {
         page: () => this.page,
         select: page => this.selectPage(page),
+        assertCanSwitchPage: nextPage => assertFixedPageUnchanged(this, nextPage),
         resolve: (target, frame) => this.resolveNative(target, frame),
         validateURL: async url => {
           await this.ensureNetworkPolicies();
@@ -167,6 +168,7 @@ export class JevBrowser {
   }
 
   private async selectPage(page: Page): Promise<void> {
+    assertFixedPageUnchanged(this, page);
     assertPageLeaseOwner(page, this);
     if (this.active) acquirePageLease(page, this, this.leasedPages);
     await this.redirectGuard?.guardPage(page);

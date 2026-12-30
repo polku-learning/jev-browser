@@ -1,6 +1,9 @@
 import type { Page } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { publicURL } from './observation.js';
+import { applyPreviewCss } from './preview-css.js';
+
+export { applyPreviewCss };
 
 export type ViewportPreset = 'mobile' | 'tablet' | 'desktop';
 export type ColorSchemePreset = 'light' | 'dark';
@@ -47,13 +50,8 @@ export interface DesignAuditResult {
   runs: DesignAuditSnapshot[];
 }
 
-/**
- * WCAG 2.2 large-scale text: 18pt (24px) regular, or 14pt (~18.67px) bold.
- * 18px regular and 14px bold are ordinary text and still require the 4.5:1 ratio.
- */
 export function isLargeScaleText(fontSizePx: number, fontWeight: number): boolean {
-  if (fontSizePx >= 24) return true;
-  return fontWeight >= 700 && fontSizePx >= 18.667;
+  return fontSizePx >= 24 || (fontWeight >= 700 && fontSizePx >= 18.667);
 }
 
 export interface DesignAuditOptions {
@@ -79,9 +77,7 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
     const shortSelector = (el: Element): string => {
       if (el.id) return `#${el.id}`;
       const tag = el.tagName.toLowerCase();
-      const cls = typeof el.className === 'string'
-        ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
-        : '';
+      const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.') : '';
       return cls ? `${tag}.${cls}` : tag;
     };
 
@@ -89,34 +85,49 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       const key = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
       if (!key) return undefined;
       let fiber = (el as unknown as Record<string, Record<string, unknown>>)[key];
-      let hops = 0;
-      while (fiber && hops < 12) {
+      for (let hops = 0; fiber && hops < 12; hops++) {
         const type = fiber.type as { displayName?: string; name?: string } | string | undefined;
         if (type && typeof type !== 'string') {
           const name = type.displayName || type.name;
           if (name && !name.startsWith('_')) return name;
         }
         fiber = fiber.return as Record<string, unknown> | undefined;
-        hops++;
       }
       return undefined;
     };
 
     const parseRgba = (color: string): [number, number, number, number] | null => {
-      const m = color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/i);
+      const m = color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+%?))?\s*\)/i);
       if (!m) return null;
-      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+      const rawAlpha = m[4];
+      const alpha = rawAlpha === undefined ? 1 : rawAlpha.endsWith('%') ? Number.parseFloat(rawAlpha) / 100 : Number(rawAlpha);
+      if (!Number.isFinite(alpha)) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3]), Math.max(0, Math.min(1, alpha))];
     };
 
-    const effectiveBg = (el: Element): [number, number, number] => {
+    const blendOver = (fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] => {
+      const a = Math.max(0, Math.min(1, fg[3]));
+      return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+    };
+
+    const resolveEffectiveBg = (el: Element): [number, number, number] | null => {
+      const layers: Array<[number, number, number, number]> = [];
       let cur: Element | null = el;
+      let base: [number, number, number] | null = null;
       while (cur) {
-        const bg = parseRgba(window.getComputedStyle(cur).backgroundColor);
-        if (bg && bg[3] > 0.1) return [bg[0], bg[1], bg[2]];
+        const st = window.getComputedStyle(cur);
+        if (st.backgroundImage && st.backgroundImage !== 'none') return null;
+        const bg = parseRgba(st.backgroundColor);
+        if (bg && bg[3] > 0) {
+          if (bg[3] >= 0.999) { base = [bg[0], bg[1], bg[2]]; break; }
+          layers.push(bg);
+        }
         const root = cur.getRootNode();
         cur = cur.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
       }
-      return scheme === 'dark' ? [18, 18, 18] : [255, 255, 255];
+      let acc: [number, number, number] = base ?? (scheme === 'dark' ? [18, 18, 18] : [255, 255, 255]);
+      for (let i = layers.length - 1; i >= 0; i--) acc = blendOver(layers[i]!, acc);
+      return acc;
     };
 
     const relLuminance = (r: number, g: number, b: number) => {
@@ -132,6 +143,48 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       const l2 = relLuminance(bg[0], bg[1], bg[2]);
       const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
       return (hi + 0.05) / (lo + 0.05);
+    };
+
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'META', 'LINK', 'HEAD', 'TITLE', 'NOSCRIPT', 'BR', 'HR', 'SVG', 'PATH']);
+    const directTextOf = (node: Element): string => Array.from(node.childNodes)
+      .filter(n => n.nodeType === Node.TEXT_NODE)
+      .map(n => (n.textContent || '').trim())
+      .join(' ')
+      .trim();
+    const isMeaningfulText = (text: string): boolean => text.length >= 2 ? /\S/.test(text) : /[\p{L}\p{N}]/u.test(text);
+
+    const clipFlags = (node: Element, st: CSSStyleDeclaration) => {
+      const clipsX = st.overflowX === 'hidden' || st.overflowX === 'clip' || st.overflow === 'hidden' || st.overflow === 'clip';
+      const clipsY = st.overflowY === 'hidden' || st.overflowY === 'clip' || st.overflow === 'hidden' || st.overflow === 'clip';
+      const isLineClamped = Number.parseInt(st.getPropertyValue('-webkit-line-clamp') || st.getPropertyValue('line-clamp'), 10) > 0;
+      return {
+        isLineClamped,
+        xClipped: clipsX && !isLineClamped && node.scrollWidth > node.clientWidth + 3 && node.clientWidth > 0,
+        yClipped: clipsY && !isLineClamped && node.scrollHeight > node.clientHeight + 3 && node.clientHeight > 0,
+      };
+    };
+
+    const hasOwnedVisibleText = (container: Element): boolean => {
+      if (isMeaningfulText(directTextOf(container))) return true;
+      const stack: Element[] = [];
+      for (const child of Array.from(container.childNodes)) {
+        if (child.nodeType === Node.ELEMENT_NODE) stack.push(child as Element);
+      }
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (skipTags.has(cur.tagName)) continue;
+        const st = window.getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+        const r = cur.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+        const flags = clipFlags(cur, st);
+        if (flags.xClipped || flags.yClipped || flags.isLineClamped) continue;
+        if (isMeaningfulText(directTextOf(cur))) return true;
+        for (const child of Array.from(cur.childNodes)) {
+          if (child.nodeType === Node.ELEMENT_NODE) stack.push(child as Element);
+        }
+      }
+      return false;
     };
 
     const push = (issue: DesignIssue) => {
@@ -160,7 +213,7 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
 
     for (const el of allElements) {
       const tag = el.tagName;
-      if (['SCRIPT', 'STYLE', 'META', 'LINK', 'HEAD', 'TITLE', 'NOSCRIPT', 'BR', 'HR', 'SVG', 'PATH'].includes(tag)) continue;
+      if (skipTags.has(tag)) continue;
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
       const rect = el.getBoundingClientRect();
@@ -168,110 +221,78 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
 
       const sel = shortSelector(el);
       const comp = reactComponentName(el);
+      const meta = comp ? { selector: sel, component: comp } : { selector: sel };
 
-      // 1. Horizontal overflow culprit
       if (docOverflow > 2 && rect.right > vw + 2 && rect.width > 10) {
         push({
-          kind: 'horizontal_overflow',
-          severity: 'error',
-          selector: sel,
-          ...(comp ? { component: comp } : {}),
+          kind: 'horizontal_overflow', severity: 'error', ...meta,
           message: `Extends ${Math.round(rect.right - vw)}px past viewport right edge (${vw}px).`,
           styles: { display: style.display, width: style.width, overflowX: style.overflowX, position: style.position },
         });
       }
 
-      // 2. Broken images
       if (tag === 'IMG') {
         const img = el as HTMLImageElement;
         if (img.complete && img.naturalWidth === 0) {
           push({
-            kind: 'broken_image',
-            severity: 'error',
-            selector: sel,
-            ...(comp ? { component: comp } : {}),
+            kind: 'broken_image', severity: 'error', ...meta,
             message: `Image failed to load (naturalWidth=0, src=${(img.getAttribute('src') || '').slice(0, 80)}).`,
           });
         }
       }
 
-      // 3. Text clipping inside overflow:hidden/clip containers
-      const directText = Array.from(el.childNodes)
-        .filter(n => n.nodeType === Node.TEXT_NODE)
-        .map(n => (n.textContent || '').trim())
-        .join(' ')
-        .trim();
-
-      if (directText.length >= 2) {
-        const clipsX = style.overflowX === 'hidden' || style.overflowX === 'clip' || style.overflow === 'hidden' || style.overflow === 'clip';
-        const clipsY = style.overflowY === 'hidden' || style.overflowY === 'clip' || style.overflow === 'hidden' || style.overflow === 'clip';
-        const isLineClamped = style.display === '-webkit-box' && Number.parseInt(style.getPropertyValue('-webkit-line-clamp'), 10) > 0;
-        if (clipsX && el.scrollWidth > el.clientWidth + 3 && el.clientWidth > 0) {
+      const flags = clipFlags(el, style);
+      if ((flags.xClipped || flags.yClipped) && hasOwnedVisibleText(el)) {
+        if (flags.xClipped) {
           push({
-            kind: 'text_clipped',
-            severity: 'warning',
-            selector: sel,
-            ...(comp ? { component: comp } : {}),
+            kind: 'text_clipped', severity: 'warning', ...meta,
             message: `Text clipped horizontally (scrollWidth=${el.scrollWidth}px > clientWidth=${el.clientWidth}px).`,
             styles: { overflow: style.overflow, whiteSpace: style.whiteSpace, width: style.width, fontSize: style.fontSize },
           });
-        } else if (clipsY && !isLineClamped && el.scrollHeight > el.clientHeight + 3 && el.clientHeight > 0) {
+        } else if (flags.yClipped) {
           push({
-            kind: 'text_clipped',
-            severity: 'warning',
-            selector: sel,
-            ...(comp ? { component: comp } : {}),
+            kind: 'text_clipped', severity: 'warning', ...meta,
             message: `Text clipped vertically (scrollHeight=${el.scrollHeight}px > clientHeight=${el.clientHeight}px).`,
             styles: { overflowY: style.overflowY, height: style.height, lineHeight: style.lineHeight, fontSize: style.fontSize },
           });
         }
+      }
 
-        // 4. Tiny font check
+      if (isMeaningfulText(directTextOf(el))) {
         const fontSize = Number.parseFloat(style.fontSize || '16');
         if (Number.isFinite(fontSize) && fontSize > 0 && fontSize < 11) {
           push({
-            kind: 'tiny_font',
-            severity: 'warning',
-            selector: sel,
-            ...(comp ? { component: comp } : {}),
+            kind: 'tiny_font', severity: 'warning', ...meta,
             message: `Font size ${fontSize}px is below readable floor (11px).`,
             styles: { fontSize: style.fontSize },
           });
         }
-
-        // 5. WCAG AA Contrast check
-        const fg = parseRgba(style.color);
-        if (fg && fg[3] > 0.5) {
-          const bg = effectiveBg(el);
-          const ratio = contrastRatio([fg[0], fg[1], fg[2]], bg);
-          const fontWeightNum = Number(style.fontWeight);
-          const isBold = fontWeightNum >= 700;
-          const isLarge = fontSize >= 24 || (isBold && fontSize >= 18.667);
-          const threshold = isLarge ? 3.0 : 4.5;
-          if (ratio < threshold) {
-            push({
-              kind: 'low_contrast',
-              severity: 'error',
-              selector: sel,
-              ...(comp ? { component: comp } : {}),
-              message: `Contrast ratio ${ratio.toFixed(2)}:1 is below WCAG AA ${threshold}:1.`,
-              styles: { color: style.color, backgroundColor: `rgb(${bg.join(',')})`, fontSize: style.fontSize },
-            });
+        const fgRaw = parseRgba(style.color);
+        if (fgRaw && fgRaw[3] > 0) {
+          const bg = resolveEffectiveBg(el);
+          if (bg !== null) {
+            const fg: [number, number, number] = fgRaw[3] < 0.999 ? blendOver(fgRaw, bg) : [fgRaw[0], fgRaw[1], fgRaw[2]];
+            const ratio = contrastRatio(fg, bg);
+            const isLarge = fontSize >= 24 || (Number(style.fontWeight) >= 700 && fontSize >= 18.667);
+            const threshold = isLarge ? 3.0 : 4.5;
+            if (ratio < threshold) {
+              push({
+                kind: 'low_contrast', severity: 'error', ...meta,
+                message: `Contrast ratio ${ratio.toFixed(2)}:1 is below WCAG AA ${threshold}:1.`,
+                styles: { color: style.color, backgroundColor: `rgb(${bg.map(v => Math.round(v)).join(',')})`, fontSize: style.fontSize },
+              });
+            }
           }
         }
       }
 
-      // 6. Interactive controls: touch target & overlap tracking
       const role = (el.getAttribute('role') ?? '').trim().toLowerCase();
       const isInteractive = ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag) || (interactiveRoles.has(role) && el.getAttribute('aria-disabled') !== 'true');
       if (isInteractive) {
         interactiveRects.push({ el, sel, rect });
         if (isMobile && (rect.width < 44 || rect.height < 44)) {
           push({
-            kind: 'small_touch_target',
-            severity: 'warning',
-            selector: sel,
-            ...(comp ? { component: comp } : {}),
+            kind: 'small_touch_target', severity: 'warning', ...meta,
             message: `Touch target ${Math.round(rect.width)}x${Math.round(rect.height)}px is smaller than 44x44px.`,
             styles: { width: `${Math.round(rect.width)}px`, height: `${Math.round(rect.height)}px`, padding: style.padding },
           });
@@ -279,11 +300,9 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
     }
 
-    // 6b. Sticky/fixed occlusion check (sticky bar covering interactive button/input center)
     const stickyEls = allElements.filter(el => {
       const st = window.getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
-      return st.position === "fixed" || st.position === "sticky";
+      return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0 && (st.position === 'fixed' || st.position === 'sticky');
     });
     if (stickyEls.length) {
       for (const item of interactiveRects) {
@@ -296,9 +315,7 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
           const occluder = stickyEls.find(s => s !== item.el && !item.el.contains(s) && (s === topEl || s.contains(topEl)));
           if (occluder) {
             push({
-              kind: "sticky_occlusion",
-              severity: "error",
-              selector: item.sel,
+              kind: 'sticky_occlusion', severity: 'error', selector: item.sel,
               message: `Interactive control is covered by sticky/fixed element ${shortSelector(occluder)} at viewport (${Math.round(cx)}, ${Math.round(cy)}).`,
               styles: { occluder: shortSelector(occluder), position: window.getComputedStyle(occluder).position },
             });
@@ -307,18 +324,15 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
     }
 
-    // 6c. Reduced-motion check when prefers-reduced-motion: reduce is active
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       for (const el of allElements) {
         const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden") continue;
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
         const animName = st.animationName;
-        const durSec = Number.parseFloat(st.animationDuration || "0");
-        if (animName && animName !== "none" && st.animationPlayState === "running" && durSec > 0.05) {
+        const durSec = Number.parseFloat(st.animationDuration || '0');
+        if (animName && animName !== 'none' && st.animationPlayState === 'running' && durSec > 0.05) {
           push({
-            kind: "reduced_motion_ignored",
-            severity: "warning",
-            selector: shortSelector(el),
+            kind: 'reduced_motion_ignored', severity: 'warning', selector: shortSelector(el),
             message: `CSS animation "${animName}" (${st.animationDuration}) still runs under prefers-reduced-motion: reduce.`,
             styles: { animationName: animName, animationDuration: st.animationDuration, animationIterationCount: st.animationIterationCount },
           });
@@ -335,9 +349,7 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
         const iy = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
         if (ix > 4 && iy > 4) {
           push({
-            kind: 'element_overlap',
-            severity: 'error',
-            selector: a.sel,
+            kind: 'element_overlap', severity: 'error', selector: a.sel,
             message: `Interactive element overlaps with ${b.sel} by ${Math.round(ix)}x${Math.round(iy)}px.`,
           });
         }
@@ -349,28 +361,13 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       : [...errorSamples, ...warningSamples.slice(0, limit - errorSamples.length)];
     const score = Math.max(0, 100 - errors * 15 - warnings * 5);
     return {
-      viewport: { width: vw, height: vh },
-      colorScheme: scheme,
-      passed: errors === 0,
-      score,
-      summary: {
-        errors,
-        warnings,
-        horizontalOverflowPx: docOverflow,
-        byKind,
-        scannedElements: allElements.length,
-        totalIssues,
-        issuesTruncated: totalIssues > issues.length,
-      },
+      viewport: { width: vw, height: vh }, colorScheme: scheme, passed: errors === 0, score,
+      summary: { errors, warnings, horizontalOverflowPx: docOverflow, byKind, scannedElements: allElements.length, totalIssues, issuesTruncated: totalIssues > issues.length },
       issues,
     };
   }, { scheme: colorScheme, limit: maxIssues });
 }
 
-/**
- * Runs a deterministic design/layout audit across current or multiple viewports & color schemes.
- * Restores original viewport and color scheme automatically when matrix checks finish.
- */
 export async function runDesignAudit(page: Page, options: DesignAuditOptions = {}): Promise<DesignAuditResult> {
   const maxIssues = Math.min(Math.max(options.maxIssues ?? 30, 1), 100);
   const viewports = options.viewports?.length ? [...options.viewports] : undefined;
@@ -391,7 +388,6 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
       await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       const scheme = await page.evaluate(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
       runs.push(await auditCurrentView(page, scheme, maxIssues));
-      // Also check mid-scroll sticky occlusion if the page is scrollable
       const maxScroll = await page.evaluate(() => Math.max(0, document.documentElement.scrollHeight - window.innerHeight));
       if (maxScroll > 120) {
         await page.evaluate(y => window.scrollTo(0, y), Math.min(240, maxScroll));
@@ -406,10 +402,7 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
             addedErrors.push(issue);
           }
         }
-        const extraUnseenSticky = Math.max(
-          0,
-          (scrolledRun.summary.byKind.sticky_occlusion ?? 0) - (primary.summary.byKind.sticky_occlusion ?? 0) - addedErrors.length,
-        );
+        const extraUnseenSticky = Math.max(0, (scrolledRun.summary.byKind.sticky_occlusion ?? 0) - (primary.summary.byKind.sticky_occlusion ?? 0) - addedErrors.length);
         const totalAdded = addedErrors.length + extraUnseenSticky;
         if (totalAdded > 0) {
           primary.summary.errors += totalAdded;
@@ -464,16 +457,5 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
   const totalErrors = runs.reduce((s, r) => s + r.summary.errors, 0);
   const totalWarnings = runs.reduce((s, r) => s + r.summary.warnings, 0);
   const score = runs.length ? Math.round(runs.reduce((s, r) => s + r.score, 0) / runs.length) : 100;
-  return {
-    url: publicURL(page.url()),
-    title: await page.title(),
-    passed: totalErrors === 0,
-    score,
-    totalErrors,
-    totalWarnings,
-    runs,
-  };
+  return { url: publicURL(page.url()), title: await page.title(), passed: totalErrors === 0, score, totalErrors, totalWarnings, runs };
 }
-
-import { applyPreviewCss } from './preview-css.js';
-export { applyPreviewCss };
