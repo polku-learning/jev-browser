@@ -16,6 +16,7 @@ type Target = Locator | ElementHandle<Element>;
 export interface NativeHost {
   page(): Page;
   select(page: Page): Promise<void>;
+  assertCanSwitchPage?: (nextPage?: Page) => void;
   resolve(target: string, frame?: number): Promise<Target>;
   validateURL(url: string): Promise<string>;
 }
@@ -24,7 +25,7 @@ type ChooserDrainMode = 'none' | 'barrier' | 'direct';
 interface TrackedPage { id: number; navigation: number; chooser?: FileChooser; holdDialogs(hold: boolean): void; detach(): void }
 const CHOOSER_DRAIN_TIMEOUT_MS = 250;
 const push = <T>(entries: T[], entry: T, limit: number) => { entries.push(entry); if (entries.length > limit) entries.shift(); };
-/** Mechanical browser operations. The shared core supplies locking, authorization and reference identity. */
+
 export class BrowserEvents {
   protected readonly files: FileAccessLike;
   protected readonly context: BrowserContext;
@@ -68,8 +69,6 @@ export class BrowserEvents {
     const tracked: TrackedPage = {
       id: ++this.pageCount,
       navigation: 0,
-      // A dialog listener disables Playwright's default dismissal and a file chooser listener suppresses the native picker,
-      // so both exist only while Jev owns them. A chooser captured meanwhile stays available until its document navigates.
       holdDialogs: hold => {
         if (hold === holding) return; holding = hold;
         if (hold) { page.on('dialog', onDialog); page.on('filechooser', onChooser); } else { page.off('dialog', onDialog); page.off('filechooser', onChooser); }
@@ -95,7 +94,6 @@ export class BrowserEvents {
     const onDownload = (d: Download) => push(this.downloads, { id: ++this.downloadCount, pageId: tracked.id, navigation: tracked.navigation, download: d }, 100);
     const onDialog = (d: Dialog) => { this.dialog = d; this.dialogId++; this.dialogPage = page; this.dialogPageId = tracked.id; this.dialogNotice?.(); this.notifyChooserWaiter(); };
     const onChooser = (c: FileChooser) => { tracked.chooser = c; this.notifyChooserWaiter(page); };
-    // A chooser belongs to the document that opened it; downloads record which main-frame navigation they came from.
     const onNavigation = (frame: Frame) => { if (frame === page.mainFrame()) { tracked.navigation++; tracked.chooser = undefined; this.notifyChooserWaiter(page); } };
     const onClose = () => { this.notifyChooserWaiter(page); tracked.detach(); this.tracked.delete(page); };
     page.on('console', onConsole); page.on('pageerror', onError); page.on('request', onRequest); page.on('response', onResponse); page.on('requestfailed', onRequestFailed); page.on('download', onDownload); page.on('framenavigated', onNavigation); page.on('close', onClose);
@@ -111,13 +109,12 @@ export class BrowserEvents {
     if (direct) this.chooserDrain = 'direct';
     else if (this.chooserDrain === 'none') this.chooserDrain = 'barrier';
   }
-  /** Borrowed Pages keep Playwright's default dialog and file chooser handling outside Jev operations unless captureDialogs is set. */
   beginOperate(): void {
     this.chooserDrain = 'none';
     this.operating = true;
     for (const tracked of this.tracked.values()) tracked.holdDialogs(this.holdsDialogs());
   }
-  /** Drains pending asynchronous filechooser delivery on borrowed pages before detaching listeners. */
+
   async finishOperate(options: { signal?: AbortSignal; deadline?: number } = {}): Promise<void> {
     const mode = this.chooserDrain;
     this.chooserDrain = 'none';
@@ -170,7 +167,7 @@ export class BrowserEvents {
     });
   }
   protected pageId(page: Page = this.host.page()): number | undefined { return this.tracked.get(page)?.id; }
-  /** Telemetry for the selected tab, or for every tab; clearing removes only what was selected. */
+
   protected scoped<T extends { pageId: number }>(entries: T[], allTabs?: boolean, clear?: boolean): T[] {
     const pageId = this.pageId(), selected = entries.filter(entry => allTabs || entry.pageId === pageId);
     if (clear) entries.splice(0, entries.length, ...entries.filter(entry => !allTabs && entry.pageId !== pageId));
@@ -195,7 +192,6 @@ export class BrowserEvents {
     this.guard();
     const notice = new Promise<'dialog'>(resolve => { this.dialogNotice = () => resolve('dialog'); });
     const task = Promise.resolve().then(fn).then(() => undefined);
-    // Register a rejection observer even when the dialog wins the race.
     void task.catch(() => undefined);
     try {
       const result = await Promise.race([task.then(() => 'finished' as const), notice]);
@@ -216,13 +212,13 @@ export class BrowserEvents {
       return { status: 'executed' };
     } finally { this.dialogNotice = undefined; if (!this.dialog) this.pendingAction = undefined; }
   }
-  /** Dismisses held dialogs, including ones the resumed action opens next, for surfaces that cannot answer them. Returns whether any were held. */
+
   async dismissDialogs(limit = 20): Promise<boolean> {
     let dismissed = false;
     for (let i = 0; i < limit && (this.dialog || this.pendingAction); i++) {
       dismissed = true;
       if (!this.dialog) { this.pendingAction = undefined; break; }
-      // A dialog of a closed page can no longer be answered; it must not keep blocking the session.
+
       try { await this.handleDialog(false); } catch { this.dialog = undefined; this.pendingAction = undefined; }
     }
     return dismissed;

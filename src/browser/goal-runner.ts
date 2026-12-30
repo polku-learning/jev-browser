@@ -47,6 +47,7 @@ import {
   type CarriedState,
   type ContinuationState,
   type GoalExecution,
+  type MatchedNetworkResponse,
   type Operation,
   type ResolvedTrajectoryConfig,
   type View,
@@ -305,24 +306,34 @@ async function runGoalLifecycle(
   host: GoalRunnerHost,
   instruction: string,
   options: RunOptions,
-  seed: RunSeed = {},
-  existingId?: string,
+  resume?: { id: string; state: ContinuationState },
 ): Promise<RunResult> {
-  const networkSpecs: NetworkExpectation[] = options.expectNetwork
-    ? Array.isArray(options.expectNetwork)
-      ? options.expectNetwork
-      : [options.expectNetwork]
+  const state = resume?.state;
+  const seed: RunSeed = state ? {
+    resolutions: state.resolutions,
+    checkpoints: state.checkpoints,
+    checkpointedInputs: state.checkpointedInputs,
+    carriedInputs: state.carried?.inputPaths,
+    pendingUnknown: state.pendingUnknown,
+    verifiedActionKeys: state.verifiedActionKeys,
+  } : {};
+  // Store the caller plan, never the per-invocation closure used by the runner.
+  const plan = storedRunOptions(options);
+  const networkSpecs: NetworkExpectation[] = plan.expectNetwork
+    ? Array.isArray(plan.expectNetwork)
+      ? plan.expectNetwork
+      : [plan.expectNetwork]
     : [];
-  const matchedNetwork: { method: string; url: string; status: number }[] = [];
-  const matchedSpecIndexes = new Set<number>();
+  const networkMatches = new Map<number, MatchedNetworkResponse>(state?.networkMatches);
   const onResponse = (response: Response) => {
     const method = response.request().method().toUpperCase();
     const url = response.url();
     const status = response.status();
     for (let i = 0; i < networkSpecs.length; i++) {
-      if (matchedSpecIndexes.has(i)) continue;
+      if (networkMatches.has(i)) continue;
       const spec = networkSpecs[i]!;
       if (spec.method && spec.method.toUpperCase() !== method) continue;
+      if (typeof spec.url !== 'string') spec.url.lastIndex = 0;
       const urlOk = typeof spec.url === 'string' ? url.includes(spec.url) : spec.url.test(url);
       if (!urlOk) continue;
       const statusOk =
@@ -332,8 +343,7 @@ async function runGoalLifecycle(
             ? status >= spec.status.min && status <= spec.status.max
             : status >= 200 && status < 300;
       if (statusOk) {
-        matchedSpecIndexes.add(i);
-        matchedNetwork.push({ method, url: publicURL(url), status });
+        networkMatches.set(i, { method, url: publicURL(url), status });
       }
     }
   };
@@ -343,63 +353,88 @@ async function runGoalLifecycle(
     const text = msg.text().trim();
     if (text && !consoleErrors.includes(text) && consoleErrors.length < 20) consoleErrors.push(text);
   };
-  const originalUntil = options.until;
+  const originalUntil = plan.until;
   const effectiveOptions: RunOptions = {
-    ...storedRunOptions(options),
+    ...plan,
     ...(options.signal ? { signal: options.signal } : {}),
     ...(networkSpecs.length
       ? {
           until: async (p, op) => {
-            if (matchedSpecIndexes.size < networkSpecs.length) return false;
+            if (networkMatches.size < networkSpecs.length) return false;
             return originalUntil ? (await originalUntil(p, op)) === true : true;
           },
         }
       : {}),
   };
-  if (networkSpecs.length) host.page().on('response', onResponse);
-  host.page().on('console', onConsole);
+  let observedPage: Page | undefined;
+  const detachObservers = () => {
+    if (!observedPage) return;
+    if (networkSpecs.length) observedPage.off('response', onResponse);
+    observedPage.off('console', onConsole);
+    observedPage = undefined;
+  };
   let result: RunResult;
   try {
     result = await host.exclusive(
       { ...effectiveOptions, timeoutMs: effectiveOptions.timeoutMs ?? host.options.timeoutMs ?? 60_000 },
       async operation => {
+        if (resume && (host.continuations.get(resume.id) !== resume.state || resume.state.page.isClosed())) {
+          throw new BrowserError('CONTINUATION_NOT_FOUND', 'This continuation is expired, completed, or belongs to another browser session.');
+        }
+        if (state && (host.page() !== state.page || pageOrigin(host.page()) !== state.origin)) {
+          throw new BrowserError('CONTINUATION_CONTEXT_CHANGED', 'Resume must use the original Page and origin.');
+        }
         await validateScopeSyntax(host.page(), effectiveOptions.scope);
-        return attachContinuation(
-          host,
-          await executeGoalOp(host, operation, instruction, effectiveOptions, seed),
-          instruction,
-          effectiveOptions,
-          existingId,
-        );
+        if (state?.carried) {
+          const observed = await capture(host.page(), {
+            ...observationOptions(host.view(plan)),
+            scope: plan.scope,
+            signal: operation.signal,
+            deadline: operation.deadline,
+          });
+          try {
+            if (state.carried.context !== JSON.stringify([observed.rawURL, observed.changeKeys])) {
+              throw new BrowserError('CONTINUATION_CONTEXT_CHANGED', 'The paused wizard view changed; carried input cannot be reused.');
+            }
+          } finally {
+            await observed.dispose();
+          }
+        }
+        operation.signal.throwIfAborted();
+        observedPage = host.page();
+        if (networkSpecs.length) observedPage.on('response', onResponse);
+        observedPage.on('console', onConsole);
+        const execution = await executeGoalOp(host, operation, instruction, effectiveOptions, seed);
+        detachObservers();
+        if (networkMatches.size) execution.result.matchedNetwork = [...networkMatches.values()];
+        if ((plan.captureConsoleErrors || execution.result.status !== 'complete') && consoleErrors.length) {
+          execution.result.consoleErrors = consoleErrors;
+        }
+        return attachContinuation(host, execution, instruction, plan, networkMatches, resume?.id);
       },
     );
   } finally {
-    if (networkSpecs.length) host.page().off('response', onResponse);
-    host.page().off('console', onConsole);
-  }
-  if (networkSpecs.length && matchedNetwork.length) result.matchedNetwork = matchedNetwork;
-  if ((options.captureConsoleErrors || result.status !== 'complete') && consoleErrors.length) {
-    result.consoleErrors = consoleErrors;
+    detachObservers();
   }
   const succeeded = result.status === 'complete' || result.status === 'healed';
   if (host.blockedPolicyEvents.length) result.blockedPolicyEvents = [...host.blockedPolicyEvents];
-  if (succeeded && options.postAudit?.length) {
-    result.audit = await host.assertSemanticBatch(options.postAudit, {
+  if (succeeded && plan.postAudit?.length) {
+    result.audit = await host.assertSemanticBatch(plan.postAudit, {
       signal: options.signal,
-      scope: options.scope,
-      timeoutMs: options.timeoutMs,
+      scope: plan.scope,
+      timeoutMs: plan.timeoutMs,
     });
   }
-  if (succeeded && options.postAuditPreset) {
+  if (succeeded && plan.postAuditPreset) {
     result.designAudit = await host.designAudit({
-      preset: options.postAuditPreset,
+      preset: plan.postAuditPreset,
       signal: options.signal,
-      timeoutMs: options.timeoutMs,
+      timeoutMs: plan.timeoutMs,
     });
   }
-  if (succeeded && options.postJudge) {
-    const { requireAllPass, ...judgeReq } = options.postJudge;
-    result.judge = await host.screenJudge(judgeReq, { signal: options.signal, timeoutMs: options.timeoutMs });
+  if (succeeded && plan.postJudge) {
+    const { requireAllPass, ...judgeReq } = plan.postJudge;
+    result.judge = await host.screenJudge(judgeReq, { signal: options.signal, timeoutMs: plan.timeoutMs });
     if (requireAllPass && !result.judge.passed) {
       throw new BrowserError(
         'ASSERTION_FAILED',
@@ -446,33 +481,5 @@ export async function resumeGoalOp(
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   };
-  const carried = state.carried;
-  if (carried) {
-    await host.exclusive(
-      { ...options, timeoutMs: options.timeoutMs ?? state.options.timeoutMs ?? host.options.timeoutMs ?? 60_000 },
-      async operation => {
-        const observed = await capture(host.page(), {
-          ...observationOptions(host.view(state.options)),
-          scope: state.options.scope,
-          signal: operation.signal,
-          deadline: operation.deadline,
-        });
-        try {
-          if (carried.context !== JSON.stringify([observed.rawURL, observed.changeKeys])) {
-            throw new BrowserError('CONTINUATION_CONTEXT_CHANGED', 'The paused wizard view changed; carried input cannot be reused.');
-          }
-        } finally {
-          await observed.dispose();
-        }
-      },
-    );
-  }
-  return runGoalLifecycle(host, state.instruction, runOptions, {
-    resolutions: state.resolutions,
-    checkpoints: state.checkpoints,
-    checkpointedInputs: state.checkpointedInputs,
-    carriedInputs: state.carried?.inputPaths,
-    pendingUnknown: state.pendingUnknown,
-    verifiedActionKeys: state.verifiedActionKeys,
-  }, continuationId);
+  return runGoalLifecycle(host, state.instruction, runOptions, { id: continuationId, state });
 }

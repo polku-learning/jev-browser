@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   JevBrowser,
   SqliteTrajectoryStore,
   exportPlaywrightCode,
+  exportPlaywrightModule,
   diffSnapshots,
   renderRunReportHtml,
   writeRunReport,
@@ -16,62 +16,7 @@ import {
 } from '../dist/index.js';
 import { fixtureBrowser } from './helpers.mjs';
 
-const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const TSC_BIN = join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
-const BIOME_BIN = join(REPO_ROOT, 'node_modules', '@biomejs', 'biome', 'bin', 'biome');
-
-function verifyGeneratedPlaywrightFiles(t, cases) {
-  const cacheRoot = join(REPO_ROOT, 'node_modules', '.cache');
-  mkdirSync(cacheRoot, { recursive: true });
-  const tscDir = mkdtempSync(join(cacheRoot, 'jev-codegen-'));
-  const biomeDir = mkdtempSync(join(tmpdir(), 'jev-codegen-biome-'));
-  t.after(() => {
-    rmSync(tscDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
-    rmSync(biomeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
-  });
-
-  const repoBiome = JSON.parse(readFileSync(join(REPO_ROOT, 'biome.json'), 'utf8'));
-  writeFileSync(
-    join(biomeDir, 'biome.json'),
-    JSON.stringify({
-      ...repoBiome,
-      vcs: { enabled: false },
-      files: { includes: ['**/*.spec.ts'] },
-      overrides: [],
-    }),
-    'utf8',
-  );
-
-  const tscFiles = [];
-  const biomeFiles = [];
-  for (const [name, code] of cases) {
-    assert.doesNotMatch(code, /\bRecord<[^>\n]*\bany\b/, `${name}: must not emit Record<..., any>`);
-    assert.doesNotMatch(code, /:\s*[^=\n]*\bany\b/, `${name}: must not emit explicit any`);
-    const tscFile = join(tscDir, `${name}.spec.ts`);
-    const biomeFile = join(biomeDir, `${name}.spec.ts`);
-    writeFileSync(tscFile, code, 'utf8');
-    writeFileSync(biomeFile, code, 'utf8');
-    tscFiles.push(tscFile);
-    biomeFiles.push(biomeFile);
-  }
-
-  const biome = spawnSync(
-    process.execPath,
-    [BIOME_BIN, 'lint', '--error-on-warnings', '--config-path', biomeDir, ...biomeFiles],
-    { cwd: biomeDir, encoding: 'utf8' },
-  );
-  assert.equal(biome.status, 0, `biome lint failed:\n${biome.stdout}\n${biome.stderr}`);
-
-  execFileSync(
-    process.execPath,
-    [TSC_BIN, '--ignoreConfig', '--noEmit', '--strict', '--noUncheckedIndexedAccess', '--skipLibCheck', ...tscFiles],
-    { cwd: REPO_ROOT, encoding: 'utf8' },
-  );
-}
-
-let browser;
-test.before(async () => { browser = await fixtureBrowser(); });
-test.after(async () => { await browser.close(); });
+import { REPO_ROOT, verifyGeneratedPlaywrightFiles } from './codegen-test-support.mjs';
 
 test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fill, select, pointer, and static cases', t => {
   const base = {
@@ -170,6 +115,7 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
     {
       ...base,
       steps: [
+        { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input' } },
         { route: base.startRoute, kind: 'select', valueKey: 'plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
       ],
     },
@@ -177,7 +123,39 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
   );
   assert.doesNotMatch(stepsOnly, /import \{ test \}/);
   assert.doesNotMatch(stepsOnly, /const inputs:/);
+  assert.doesNotMatch(stepsOnly, /\breadValue\(/);
   assert.match(stepsOnly, /selectOption\(String\(inputs\["plan"\] \?\? ''\)\)/);
+
+  const wrappedSteps = [
+    "import { test } from '@playwright/test';",
+    '',
+    'test("steps format self-contained", async ({ page }) => {',
+    '  const inputs: Record<string, unknown> = { lesson: { date: "2026-12-30" }, plan: "pro" };',
+    ...stepsOnly.trimEnd().split('\n').map(line => `  ${line}`),
+    '});',
+    '',
+  ].join('\n');
+
+  const multiPointerModule = exportPlaywrightModule([
+    {
+      ...base,
+      key: 'ptr-key-111111111111',
+      instruction: 'First pointer flow',
+      steps: [
+        { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input' } },
+      ],
+    },
+    {
+      ...base,
+      key: 'ptr-key-222222222222',
+      instruction: 'Second pointer flow',
+      steps: [
+        { route: base.startRoute, kind: 'select', valueKey: '/account/plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      ],
+    },
+  ]);
+  assert.equal((multiPointerModule.match(/import \{ test \} from '@playwright\/test';/g) ?? []).length, 1);
+  assert.equal((multiPointerModule.match(/function readValue\(/g) ?? []).length, 1);
 
   verifyGeneratedPlaywrightFiles(t, [
     ['mixed-fill-static-select', mixedFillAndStaticSelect],
@@ -187,7 +165,51 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
     ['static-select-only', staticSelectOnly],
     ['missing-locator-parameterized', missingLocatorParameterized],
     ['custom-values-var', customValuesVar],
+    ['steps-format-nested-and-flat', wrappedSteps],
+    ['multi-pointer-module', multiPointerModule],
   ]);
+
+  const stepsRuntimeDir = mkdtempSync(join(tmpdir(), 'jev-steps-rt-'));
+  t.after(() => rmSync(stepsRuntimeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
+  const stepsRuntimeScript = join(stepsRuntimeDir, 'check-steps.ts');
+  const protoSteps = exportPlaywrightCode(
+    {
+      ...base,
+      steps: [
+        { route: base.startRoute, kind: 'fill', valueKey: '/lesson/date', locator: { frame: 0, role: 'textbox', name: 'Lesson date', tag: 'input' } },
+        { route: base.startRoute, kind: 'fill', valueKey: '/toString', locator: { frame: 0, role: 'textbox', name: 'Proto', tag: 'input' } },
+        { route: base.startRoute, kind: 'select', valueKey: 'plan', locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } },
+      ],
+    },
+    { format: 'steps', valuesVar: 'inputs' },
+  );
+  writeFileSync(
+    stepsRuntimeScript,
+    [
+      "import assert from 'node:assert/strict';",
+      'const calls: Array<{ op: string; name: string; value: string }> = [];',
+      'const page = {',
+      '  getByRole(_role: string, opts: { name: string }) {',
+      '    return {',
+      '      fill: async (value: string) => { calls.push({ op: "fill", name: opts.name, value }); },',
+      '      selectOption: async (value: string) => { calls.push({ op: "selectOption", name: opts.name, value }); },',
+      '    };',
+      '  },',
+      '};',
+      'const inputs: Record<string, unknown> = { lesson: { date: "2026-12-30" }, plan: "pro" };',
+      'async function run() {',
+      ...protoSteps.trimEnd().split('\n').map(line => `  ${line}`),
+      '}',
+      'await run();',
+      'assert.deepEqual(calls, [',
+      '  { op: "fill", name: "Lesson date", value: "2026-12-30" },',
+      '  { op: "fill", name: "Proto", value: "" },',
+      '  { op: "selectOption", name: "Plan", value: "pro" },',
+      ']);',
+    ].join('\n'),
+    'utf8',
+  );
+  execFileSync(process.execPath, [stepsRuntimeScript], { encoding: 'utf8' });
 
   // Verify emitted pointer helper runtime behavior without null dereferences or prototype leaks.
   const helperMatch = escapedPointerAndFlatFill.match(/function readValue\([\s\S]*?\n\}/);
@@ -209,109 +231,6 @@ test('exportPlaywrightCode ejects strict, Biome-clean Playwright code across fil
     'utf8',
   );
   execFileSync(process.execPath, [helperScript], { encoding: 'utf8' });
-});
-
-test('exported locators use the recorded accessible form for same-name controls', async t => {
-  const page = await browser.newPage();
-  const core = new JevBrowser({ page });
-  t.after(async () => { await core.close(); await page.close(); });
-  page.setDefaultTimeout(700);
-  const generatedFiles = [];
-  const executeSteps = async (locator, kind) => {
-    const record = {
-      version: 1, key: 'form-scope', instruction: 'Edit second details', startRoute: 'about:blank',
-      recordedAt: '2026-12-01T00:00:00Z',
-      steps: [{ route: 'about:blank', kind, locator, ...(kind === 'fill' ? { valueKey: 'draft' } : {}) }],
-    };
-    generatedFiles.push([String(generatedFiles.length), exportPlaywrightCode(record)]);
-    const code = exportPlaywrightCode(record, { format: 'steps' });
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    await new AsyncFunction('page', 'values', code)(page, { draft: 'edited' });
-  };
-
-  const cases = [
-    { key: 'role', controls: i => `<button type="button" id="target-${i}" onclick="this.dataset.clicked='yes'">Save</button>`, kind: 'click', expected: 'yes' },
-    { key: 'field', controls: i => `<input type="password" name="draft" id="target-${i}" value="original">`, kind: 'fill', expected: 'edited' },
-    { key: 'label', controls: i => `<label for="target-${i}">Draft</label><input type="password" id="target-${i}" value="original">`, kind: 'fill', expected: 'edited' },
-    { key: 'tag', controls: i => `<input type="password" id="target-${i}" value="original">`, kind: 'fill', expected: 'edited' },
-  ];
-  for (const row of cases) {
-    await t.test(row.key, async () => {
-      await page.setContent(`
-        <h2 id="second-heading">Second details</h2>
-        <form aria-label="First details">${row.controls(1)}</form>
-        <form aria-labelledby="second-heading">${row.controls(2)}</form>
-      `);
-      const snapshot = await core.snapshot();
-      const target = snapshot.elements.find(element => element.formName === 'Second details');
-      assert.ok(target, 'the actual recorded owner must be the second accessible form');
-      const locator = { frame: target.frame, role: target.role, name: target.name, tag: target.tag,
-        ...(target.fieldName ? { fieldName: target.fieldName } : {}), formName: target.formName };
-      await executeSteps(locator, row.kind);
-      if (row.kind === 'click') {
-        assert.equal(await page.locator('#target-1').getAttribute('data-clicked'), null);
-        assert.equal(await page.locator('#target-2').getAttribute('data-clicked'), row.expected);
-      } else {
-        assert.equal(await page.locator('#target-1').inputValue(), 'original');
-        assert.equal(await page.locator('#target-2').inputValue(), row.expected);
-      }
-    });
-  }
-
-  await t.test('visible text decoy is not the accessible form owner', async () => {
-    await page.setContent(`
-      <form aria-label="First details"><p>Second details</p><button type="button" id="decoy" onclick="this.dataset.clicked='yes'">Save</button></form>
-      <form aria-label="Second details"><button type="button" id="correct" onclick="this.dataset.clicked='yes'">Save</button></form>
-    `);
-    const snapshot = await core.snapshot();
-    const target = snapshot.elements.find(element => element.formName === 'Second details');
-    assert.ok(target);
-    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
-    assert.equal(await page.locator('#decoy').getAttribute('data-clicked'), null);
-    assert.equal(await page.locator('#correct').getAttribute('data-clicked'), 'yes');
-  });
-
-  await t.test('a named search form remains a native form owner', async () => {
-    await page.setContent(`
-      <form role="search" aria-label="First search"><button type="button" id="search-1" onclick="this.dataset.clicked='yes'">Go</button></form>
-      <form role="search" aria-label="Second search"><button type="button" id="search-2" onclick="this.dataset.clicked='yes'">Go</button></form>
-    `);
-    const snapshot = await core.snapshot();
-    const target = snapshot.elements.find(element => element.formName === 'Second search');
-    assert.ok(target);
-    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
-    assert.equal(await page.locator('#search-1').getAttribute('data-clicked'), null);
-    assert.equal(await page.locator('#search-2').getAttribute('data-clicked'), 'yes');
-  });
-
-  await t.test('native association outside the form excludes a differently owned descendant', async () => {
-    await page.setContent(`
-      <form id="first" aria-label="First details"></form>
-      <form id="second:details" aria-label="Second details">
-        <button type="button" form="first" id="wrong-descendant" onclick="this.dataset.clicked='yes'">Save</button>
-      </form>
-      <button type="button" form="second:details" id="owned-outside" onclick="this.dataset.clicked='yes'">Save</button>
-    `);
-    const snapshot = await core.snapshot();
-    const target = snapshot.elements.find(element => element.formName === 'Second details');
-    assert.ok(target);
-    await executeSteps({ frame: target.frame, role: target.role, name: target.name, tag: target.tag, formName: target.formName }, 'click');
-    assert.equal(await page.locator('#wrong-descendant').getAttribute('data-clicked'), null);
-    assert.equal(await page.locator('#owned-outside').getAttribute('data-clicked'), 'yes');
-  });
-
-  await t.test('duplicate exact accessible form is not silently resolved', async () => {
-    await page.setContent(`
-      <form aria-label="Second details"><button type="button" onclick="this.dataset.clicked='yes'">Save</button></form>
-      <form aria-label="Second details"><button type="button" onclick="this.dataset.clicked='yes'">Save</button></form>
-    `);
-    await assert.rejects(
-      executeSteps({ frame: 0, role: 'button', name: 'Save', tag: 'button', formName: 'Second details' }, 'click'),
-      /strict mode violation/,
-    );
-    assert.equal(await page.locator('[data-clicked]').count(), 0);
-  });
-  verifyGeneratedPlaywrightFiles(t, generatedFiles);
 });
 
 test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and compiles strictly', async t => {
@@ -352,7 +271,20 @@ test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and
   });
   assert.match(out, /Select billing tier/);
   assert.doesNotMatch(out, /Fill coupon code/);
-  verifyGeneratedPlaywrightFiles(t, [['cli-sqlite-single-key', out]]);
+
+  const allOut = execFileSync(process.execPath, ['dist/cli.js', 'export-playwright', dbPath], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  });
+  assert.match(allOut, /Select billing tier/);
+  assert.match(allOut, /Fill coupon code/);
+  assert.equal((allOut.match(/import \{ test \} from '@playwright\/test';/g) ?? []).length, 1);
+  assert.equal((allOut.match(/function readValue\(/g) ?? []).length, 1);
+
+  verifyGeneratedPlaywrightFiles(t, [
+    ['cli-sqlite-single-key', out],
+    ['cli-sqlite-all-keys', allOut],
+  ]);
 
   const missing = spawnSync(process.execPath, ['dist/cli.js', 'export-playwright', dbPath, 'missing-key'], {
     cwd: REPO_ROOT,
@@ -368,9 +300,10 @@ test('CLI `export-playwright` exports a single SQLite trajectory key cleanly and
 });
 
 test('diffSnapshots and browser.snapshotDiff return only added/changed/removed elements and texts', async t => {
+  const browser = await fixtureBrowser();
   const page = await browser.newPage();
   const core = new JevBrowser({ page });
-  t.after(async () => { await core.close(); await page.close(); });
+  t.after(async () => { await core.close(); await page.close(); await browser.close(); });
 
   await page.setContent('<button id="a">Start</button><p id="msg">Idle</p>');
   const d1 = await core.snapshotDiff();
@@ -430,6 +363,41 @@ test('renderRunReportHtml and writeRunReport generate escaped self-contained HTM
   assert.match(html, /Zero-LLM Replay/);
   writeRunReport(fakeResult, outPath, meta);
   assert.equal(readFileSync(outPath, 'utf8'), html);
+
+  const parseHex = hex => {
+    const clean = hex.trim().replace(/^#/, '');
+    const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+    assert.match(full, /^[0-9a-fA-F]{6}$/, `Unexpected hex color: ${hex}`);
+    return [0, 2, 4].map(i => Number.parseInt(full.slice(i, i + 2), 16) / 255);
+  };
+  const relativeLuminance = hex => {
+    const [r, g, b] = parseHex(hex).map(c => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = relativeLuminance(fg);
+    const l2 = relativeLuminance(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const statusCases = [
+    { label: 'complete', result: { ...fakeResult, status: 'complete', replay: undefined } },
+    { label: 'healed-status', result: { ...fakeResult, status: 'healed', replay: undefined } },
+    { label: 'healed-verdict', result: { ...fakeResult, status: 'complete', replay: { ...fakeResult.replay, verdict: 'healed' } } },
+    { label: 'unverified', result: { ...fakeResult, status: 'unverified', replay: undefined } },
+    { label: 'failed', result: { ...fakeResult, status: 'failed', replay: undefined } },
+    { label: 'stopped', result: { ...fakeResult, status: 'stopped', replay: undefined } },
+  ];
+  for (const { label, result } of statusCases) {
+    const reportHtml = renderRunReportHtml(result, meta);
+    const badgeRule = reportHtml.match(/\.badge\s*\{[^}]*\}/);
+    assert.ok(badgeRule, `${label}: expected .badge CSS rule`);
+    const fgMatch = badgeRule[0].match(/color:\s*(#[0-9a-fA-F]{3,6})/);
+    const bgMatch = badgeRule[0].match(/background:\s*(#[0-9a-fA-F]{3,6})/);
+    assert.ok(fgMatch && bgMatch, `${label}: expected hex color and background on .badge`);
+    const ratio = contrastRatio(fgMatch[1], bgMatch[1]);
+    assert.ok(ratio >= 4.5, `${label}: badge contrast ${ratio.toFixed(3)}:1 (${fgMatch[1]} on ${bgMatch[1]}) must be >= 4.5:1`);
+  }
 });
 
 test('CLI `skills get` prints the bundled SKILL.md directly from the package', () => {

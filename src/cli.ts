@@ -15,7 +15,7 @@ import { assertMcpOptions, parseCLI, commandFromCLI, positive, readJSON, isMcpCo
 import { installBrowser } from './install.js';
 import { capabilityNames, requireCapability } from './capabilities.js';
 import { version } from './version.js';
-import { exportPlaywrightCode } from './codegen.js';
+import { exportPlaywrightModule } from './codegen.js';
 import { redactSecrets, redactString } from './redact.js';
 import { SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import type { TrajectoryRecord } from './trajectory.js';
@@ -132,7 +132,7 @@ async function main(): Promise<void> {
       records = wantedKey ? (raw[wantedKey] ? [raw[wantedKey]] : []) : Object.values(raw);
     }
     if (!records.length) throw new BrowserError('NO_MATCH', 'No matching trajectory records found.');
-    process.stdout.write(redactString(records.map(r => exportPlaywrightCode(r)).join('\n')));
+    process.stdout.write(redactString(exportPlaywrightModule(records)));
     return;
   }
   if (name === 'mcp') {

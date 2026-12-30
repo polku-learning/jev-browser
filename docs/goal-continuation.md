@@ -22,7 +22,7 @@ Current-field binding and explicit later-stage placement share a decision fronti
 
 Each automatic checkpoint needs a fresh read-only result with locally matching identity and field evidence. The model selects observed sources and distinguishes a successful intermediate stage from final completion; local code compares the selected values. An incomplete, rejected, ambiguous, or mismatched result does not authorize another commit.
 
-`expect` is a final-goal assertion, not an assertion that must pass after the first intermediate checkpoint. A read-only `until` predicate remains authoritative; if both `until` and `expect` are supplied, both must pass. A model's done answer cannot replace either check.
+`expect` is a final-goal assertion, not an assertion that must pass after the first intermediate checkpoint. A read-only `until` predicate remains authoritative; if both `until` and `expect` are supplied, both must pass. A model's done answer cannot replace either check. `expectNetwork` is the same final verification plan across a continuation: matching responses observed in earlier invocations remain valid, each required response is checked once, and any original caller predicate still has to pass. `matchedNetwork` reports the accumulated accepted observations, not just the most recent invocation. Requested post-run checks still apply after resumed completion.
 
 ## Continue after missing data
 

@@ -28,7 +28,7 @@ export function renderRunReportHtml(rawResult: RunResult, rawMeta: RunReportMeta
   const title = meta.title ?? 'jev-browser Run Report';
   const generatedAt = meta.generatedAt ?? new Date().toISOString();
   const isHealed = result.status === 'healed' || result.replay?.verdict === 'healed';
-  const statusColor = isHealed ? '#d97706' : result.status === 'complete' ? '#16a34a' : result.status === 'unverified' ? '#d97706' : '#dc2626';
+  const statusColor = isHealed ? '#b45309' : result.status === 'complete' ? '#15803d' : result.status === 'unverified' ? '#b45309' : '#dc2626';
   const replayLabel = result.replay
     ? result.replay.hit
       ? result.replay.repairedSteps

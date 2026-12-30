@@ -41,6 +41,30 @@ import {
 
 const pageLeases = new WeakMap<Page, object>();
 const externalPages = new WeakSet<Page>();
+const fixedPageBindings = new WeakMap<object, { page: Page; actorId: string; owner: object }>();
+
+export function bindFixedPage(browser: object, page: Page, actorId: string, owner: object): void {
+  const existing = fixedPageBindings.get(browser);
+  if (existing && existing.owner !== owner) {
+    throw new BrowserError('CONFIG', `JevBrowser is already bound to actor "${existing.actorId}" in another session pool.`);
+  }
+  fixedPageBindings.set(browser, { page, actorId, owner });
+}
+
+export function unbindFixedPage(browser: object, owner: object): void {
+  const existing = fixedPageBindings.get(browser);
+  if (existing && existing.owner === owner) fixedPageBindings.delete(browser);
+}
+
+export function assertFixedPageUnchanged(browser: object, nextPage?: Page): void {
+  const binding = fixedPageBindings.get(browser);
+  if (binding && nextPage !== binding.page) {
+    throw new BrowserError(
+      'CONFIG',
+      `Actor "${binding.actorId}" is bound to a fixed Page and cannot switch or close its bound tab.`,
+    );
+  }
+}
 
 export function markExternalPage(page: Page): void {
   externalPages.add(page);
