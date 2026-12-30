@@ -57,3 +57,9 @@ test('structured schemas cannot inject default-valued nested data', async t => {
   const { core } = await fixture(t, '<p>No data</p>', recordsEngine());
   await assert.rejects(core.extract('Read invoice', z.object({ invoice: z.object({ amount: z.number().default(999) }) })), { code: 'UNSUPPORTED_SCHEMA' });
 });
+test('open shadow-root row text is owned by the light-DOM record', async t => {
+  const html = `<script>customElements.define('x-card', class extends HTMLElement { constructor(){ super(); this.attachShadow({mode:'open'}); } connectedCallback(){ const p=this.shadowRoot.querySelector('p') || document.createElement('p'); p.textContent=this.dataset.label; if(!this.shadowRoot.contains(p)) this.shadowRoot.appendChild(p); } });</script><ul><li class="row"><x-card data-label="April"></x-card></li><li class="row"><x-card data-label="May"></x-card></li></ul>`;
+  const { core } = await fixture(t, html, engine((q) => 'include' in q.criteria ? 'include' : c => c && ['April', 'May'].includes(c.value)));
+  const r = await core.extract('Read rows', z.array(z.object({ name: z.string() })), { recordsScope: '.row' });
+  assert.deepEqual(r.data, [{ name: 'April' }, { name: 'May' }]);
+});

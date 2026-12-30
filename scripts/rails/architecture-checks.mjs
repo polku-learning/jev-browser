@@ -303,8 +303,26 @@ export function checkContentEditableSelectors(filesWithSources) {
 
 export function findUndescribedSchemaProperties(rootPath, schema) {
   const undescribed = [];
+  const seenRefs = new Set();
+  const resolveRef = (ref) => {
+    if (!ref.startsWith('#/')) return undefined;
+    let target = schema;
+    for (const part of ref.slice(2).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'))) {
+      if (!target || typeof target !== 'object') return undefined;
+      target = target[part];
+    }
+    return target && typeof target === 'object' ? target : undefined;
+  };
   const walk = (node, currentPath) => {
     if (!node || typeof node !== 'object') return;
+    if (typeof node.$ref === 'string') {
+      const key = node.$ref;
+      if (!seenRefs.has(key)) {
+        seenRefs.add(key);
+        const target = resolveRef(node.$ref);
+        if (target) walk(target, currentPath);
+      }
+    }
     if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
       for (const [key, propSchema] of Object.entries(node.properties)) {
         const propPath = `${currentPath}.${key}`;
@@ -323,6 +341,9 @@ export function findUndescribedSchemaProperties(rootPath, schema) {
     }
     if (node.additionalProperties && typeof node.additionalProperties === 'object' && !Array.isArray(node.additionalProperties)) {
       walk(node.additionalProperties, `${currentPath}.*`);
+    }
+    if (Array.isArray(node.prefixItems)) {
+      for (const [index, itemSchema] of node.prefixItems.entries()) walk(itemSchema, `${currentPath}[${index}]`);
     }
     for (const combinator of ['anyOf', 'oneOf', 'allOf']) {
       if (Array.isArray(node[combinator])) {

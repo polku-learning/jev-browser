@@ -359,6 +359,10 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
           if (stopOnFirstError) { stoppedEarly = i < request.steps.length - 1; break; }
         }
       }
+      if (!aborted && batchDeadline !== undefined && performance.now() > batchDeadline) {
+        aborted = true;
+        abortReason = publicError(batchSignal?.aborted ? batchSignal.reason : new BrowserError('TIMEOUT', 'The batch_execute operation timed out.'));
+      }
       const status: BatchExecuteResult['status'] =
         failed === 0 && !aborted
           ? 'complete'

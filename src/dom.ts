@@ -19,6 +19,29 @@ function context(el: Element): string {
     ?? el.closest('fieldset,form,article,section,[role="dialog"]') ?? el.parentElement;
   return normalize(contextText(group)).slice(0, 500);
 }
+function composedContains(ancestor: Element, descendant: Element): boolean {
+  let node: Node | null = descendant;
+  while (node) {
+    if (node === ancestor) return true;
+    if (node instanceof ShadowRoot) node = node.host;
+    else if (node instanceof Node && node.parentNode) {
+      const parent: Node = node.parentNode;
+      if (parent instanceof ShadowRoot) node = parent.host;
+      else node = parent;
+    } else node = null;
+  }
+  return false;
+}
+function composedContextText(el: Element): string {
+  const parts: string[] = [];
+  const visit = (node: Element) => {
+    const text = contextText(node);
+    if (text) parts.push(text);
+    if (node.shadowRoot) for (const child of node.shadowRoot.children) visit(child as Element);
+  };
+  visit(el);
+  return parts.join(' ');
+}
 function isFillable(el: Element): boolean {
   if (el instanceof HTMLTextAreaElement || editableHost(el)) return true;
   return el instanceof HTMLInputElement && !['button','checkbox','color','file','hidden','image','radio','range','reset','submit'].includes(el.type);
@@ -196,8 +219,8 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
   }
   const recordNodes = (explicitRecords ?? [...visited].filter(el => el.matches('tbody tr,[role="row"],li,[role="listitem"],article'))).filter(el => visited.has(el) && visible(el));
   const records = recordNodes.map((el, index) => {
-    const parent = recordNodes.findIndex(other => other !== el && other.contains(el) && !recordNodes.some(between => between !== other && between !== el && other.contains(between) && between.contains(el)));
-    return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select') && !isEditable(el) && !el.querySelector('input,textarea,select') && !hasEditableDescendant(el), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
+    const parent = recordNodes.findIndex(other => other !== el && composedContains(other, el) && !recordNodes.some(between => between !== other && between !== el && composedContains(other, between) && composedContains(between, el)));
+    return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select') && !isEditable(el) && !el.querySelector('input,textarea,select') && !hasEditableDescendant(el), context: normalize(composedContextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || composedContains(el, node) ? [i] : []) };
   });
   return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
 }
