@@ -59,3 +59,70 @@ test('wait_for selector state checks every match across attached frames', async 
   assert.equal((await core.native({ command: 'wait_for', target: '.loading', state: 'hidden', frame: childIndex }, { timeoutMs: 1000 })).status, 'complete');
   await assert.rejects(core.native({ command: 'wait_for', target: '.loading', state: 'visible' }, { timeoutMs: 200 }), { code: 'TIMEOUT' });
 });
+
+test('wait_for hidden selector does not falsely complete while matching rows reorder via requestAnimationFrame', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent(`
+    <main id="rows"><p class="loading" hidden>Hidden</p><p class="loading">Visible</p></main>
+    <script>
+      window.swaps = 0; window.invariant = true; window.run = true;
+      function update() {
+        if (!window.run) return;
+        rows.append(rows.firstElementChild);
+        window.swaps++;
+        window.invariant &&= Array.from(rows.children)
+          .filter(el => !el.hidden && el.getBoundingClientRect().height > 0).length === 1;
+        requestAnimationFrame(update);
+      }
+      requestAnimationFrame(update);
+    </script>
+  `);
+  let falseCompletes = 0;
+  for (let i = 0; i < 24; i++) {
+    try {
+      await core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 190 });
+      falseCompletes++;
+    } catch (error) {
+      assert.equal(error.code, 'TIMEOUT');
+      assert.equal(error.retryable, true);
+    }
+  }
+  await page.evaluate(() => { window.run = false; });
+  const result = await page.evaluate(() => ({ swaps: window.swaps, invariant: window.invariant }));
+  assert.equal(falseCompletes, 0);
+  assert.ok(result.swaps > 0);
+  assert.equal(result.invariant, true);
+});
+
+test('wait_for hidden selector does not falsely complete while matching rows reorder via timer', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent(`
+    <main id="rows"><p class="loading" hidden>Hidden</p><p class="loading">Visible</p></main>
+    <script>
+      window.swaps = 0; window.invariant = true; window.run = true;
+      function update() {
+        if (!window.run) return;
+        rows.append(rows.firstElementChild);
+        window.swaps++;
+        window.invariant &&= Array.from(rows.children)
+          .filter(el => !el.hidden && el.getBoundingClientRect().height > 0).length === 1;
+      }
+      setInterval(update, 1);
+    </script>
+  `);
+  let falseCompletes = 0;
+  for (let i = 0; i < 24; i++) {
+    try {
+      await core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 190 });
+      falseCompletes++;
+    } catch (error) {
+      assert.equal(error.code, 'TIMEOUT');
+      assert.equal(error.retryable, true);
+    }
+  }
+  await page.evaluate(() => { window.run = false; });
+  const result = await page.evaluate(() => ({ swaps: window.swaps, invariant: window.invariant }));
+  assert.equal(falseCompletes, 0);
+  assert.ok(result.swaps > 0);
+  assert.equal(result.invariant, true);
+});
