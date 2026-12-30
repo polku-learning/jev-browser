@@ -95,6 +95,8 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     while (cur) {
       const st = window.getComputedStyle(cur);
       let bg: [number, number, number, number] = [0, 0, 0, 0];
+      // Non-normal blend groups can depend on the backdrop even with fully opaque paint.
+      if (st.display !== 'contents' && st.mixBlendMode && st.mixBlendMode !== 'normal') return null;
       // An opaque pair hides this backing layer, but still participates in ancestor group opacity below.
       if (st.display !== 'contents' && (bgBuf[3] < 1 || fgBuf[3] < 1)) {
         if (st.backgroundImage && st.backgroundImage !== 'none') return null;

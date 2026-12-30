@@ -190,3 +190,24 @@ test('design_audit distinguishes occluded images from backgrounds still needed a
   // #unknown instead exposes the outer image after group opacity, so its ratio is not known from colors alone.
   assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#panel', '#control', '#dim']);
 });
+
+test('design_audit does not infer normal source-over contrast through unknown blend groups (#320)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;background:white;font:20px/30px sans-serif}
+    .image{background-image:linear-gradient(#f00,#f00);width:280px}
+    .panel{background:white;color:#0f0;margin:0;width:280px;height:40px}
+    .blend{mix-blend-mode:multiply}</style>
+    <div class=image><p class=panel id=normal>MMMMMMMM Normal</p></div>
+    <div class=image><p class="panel blend" id=blend>MMMMMMMM Blended</p></div>
+    <div class=image><section class=blend><p class=panel id=group>MMMMMMMM Group blend</p></section></div>
+    <p class=panel id=literal style="background:#f00;color:black">MMMMMMMM Literal</p>
+  `);
+  const result = await runDesignAudit(page, { maxIssues: 100 });
+  // Multiply on the opaque panel (or its group) preserves the red backdrop and renders lime glyphs black,
+  // like #literal (5.25:1). The source-over-only audit cannot infer the blended pair from alpha alone.
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#normal']);
+});
