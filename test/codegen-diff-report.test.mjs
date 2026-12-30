@@ -327,6 +327,30 @@ test('diffSnapshots and browser.snapshotDiff return only added/changed/removed e
   assert.equal(diffSnapshots(snapA, snapB).urlChanged, true);
 });
 
+test('diffSnapshots counts duplicated texts and suppresses removals from truncated observations', () => {
+  const mk = (texts, truncatedTexts = false) => ({ id: '1', url: 'https://a', title: 'A', elements: [], texts, truncated: truncatedTexts, truncatedElements: false, truncatedTexts, scroll: { y: 0, maxY: 0, height: 600 } });
+  const t = { frame: 0, role: 'paragraph', text: 'Ready' };
+  assert.equal(diffSnapshots(mk([t]), mk([{ ...t, id: 'x' }, { ...t, id: 'y' }])).summary.addedTexts, 1);
+  assert.equal(diffSnapshots(mk([{ ...t, id: 'x' }, { ...t, id: 'y' }]), mk([t])).summary.removedTexts, 1);
+  assert.equal(diffSnapshots(mk([t]), mk([t])).summary.addedTexts, 0);
+  const el = { id: 'e', frame: 0, role: 'button', name: 'B', context: '', tag: 'button', inputType: '', disabled: false, readOnly: false, fillable: false };
+  const prev = { id: '1', url: 'https://a', title: 'A', elements: [{ ...el, id: 'a', name: 'A' }, { ...el, id: 'b', name: 'B' }], texts: [], truncated: false, truncatedElements: false, truncatedTexts: false, scroll: { y: 0, maxY: 0, height: 600 } };
+  const limited = { ...prev, id: '2', elements: [{ ...el, id: 'a', name: 'A' }], truncated: true, truncatedElements: true, truncatedTexts: false };
+  const limitedDiff = diffSnapshots(prev, limited);
+  assert.equal(limitedDiff.removedElements.length, 0);
+  assert.equal(limitedDiff.incompleteComparison, true);
+  const complete = { ...prev, id: '3', elements: [{ ...el, id: 'a', name: 'A' }] };
+  assert.equal(diffSnapshots(prev, complete).removedElements.length, 1);
+  assert.equal(diffSnapshots(prev, complete).incompleteComparison, false);
+});
+
+test('exportPlaywrightCode keeps a parameterized select when a recorded observation also exists', () => {
+  const base = { version: 1, key: 'abcdef0123456789', instruction: 'Choose plan', startRoute: 'http://127.0.0.1:<port>/plan', recordedAt: '2026-12-01T00:00:00Z' };
+  const exported = exportPlaywrightCode({ ...base, steps: [{ route: base.startRoute, kind: 'select', valueKey: '/choice', options: [{ label: 'A', value: 'a' }], locator: { frame: 0, role: 'combobox', name: 'Plan', tag: 'select' } }] });
+  assert.match(exported, /selectOption\(readValue\(values, \["choice"\]\)\)/);
+  assert.doesNotMatch(exported, /selectOption\(\[\{"label":"A"\}\]\)/);
+});
+
 test('matchSemanticElement tolerates dynamic numeric counters in button labels when unique', () => {
   const snap = {
     id: '1', url: 'https://example.com', title: 'Cart',

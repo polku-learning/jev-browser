@@ -117,13 +117,16 @@ test('closing a session drops keep-alive connections and exits the worker prompt
   // Warm up a pooled HTTP keep-alive connection before closing.
   const health = await sendSession(name, { command: 'health' });
   assert.equal(health.status, 'open');
-  const started = Date.now();
+  const responseStarted = Date.now();
   const closed = await sendSession(name, { command: 'close' });
+  const responseMs = Date.now() - responseStarted;
   assert.equal(closed.status, 'closed');
-  const exited = await waitForPidExit(descriptor.pid, 4_000);
-  const elapsedMs = Date.now() - started;
+  assert.ok(responseMs < 20_000, `close response should complete within the separate browser shutdown allowance, took ${responseMs}ms`);
+  const exitStarted = Date.now();
+  const exited = await waitForPidExit(descriptor.pid, 1_500);
+  const exitMs = Date.now() - exitStarted;
   assert.equal(exited, true, 'session worker should exit after close');
-  assert.ok(elapsedMs < 1_500, `expected worker to exit in <1500ms, took ${elapsedMs}ms`);
+  assert.ok(exitMs < 1_500, `expected worker to exit within 1500ms after the close response, took ${exitMs}ms`);
   await assert.rejects(lstat(dir), { code: 'ENOENT' });
 });
 

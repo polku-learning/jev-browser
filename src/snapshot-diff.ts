@@ -27,6 +27,7 @@ export interface SnapshotDiff {
   changedElements: ElementChange[];
   addedTexts: TextEvidence[];
   removedTexts: Pick<TextEvidence, 'frame' | 'role' | 'text'>[];
+  incompleteComparison: boolean;
   summary: {
     addedElements: number;
     removedElements: number;
@@ -100,6 +101,7 @@ export function diffSnapshots(previous: Snapshot | undefined, current: Snapshot)
       changedElements: [],
       addedTexts: current.texts,
       removedTexts: [],
+      incompleteComparison: false,
       summary: {
         addedElements: current.elements.length,
         removedElements: 0,
@@ -156,18 +158,38 @@ export function diffSnapshots(previous: Snapshot | undefined, current: Snapshot)
   }
 
   const removedElements: SnapshotDiff['removedElements'] = [];
-  for (const [key, el] of prevEls) {
-    if (!currEls.has(key)) {
-      removedElements.push({ frame: el.frame, role: el.role, name: el.name, tag: el.tag, fieldName: el.fieldName });
+  if (!current.truncatedElements) {
+    for (const [key, el] of prevEls) {
+      if (!currEls.has(key)) {
+        removedElements.push({ frame: el.frame, role: el.role, name: el.name, tag: el.tag, fieldName: el.fieldName });
+      }
     }
   }
 
-  const prevTextSet = new Map(previous.texts.map(t => [textKey(t), t]));
-  const currTextSet = new Map(current.texts.map(t => [textKey(t), t]));
-  const addedTexts = current.texts.filter(t => !prevTextSet.has(textKey(t)));
-  const removedTexts = previous.texts
-    .filter(t => !currTextSet.has(textKey(t)))
-    .map(t => ({ frame: t.frame, role: t.role, text: t.text }));
+  const countTexts = (texts: TextEvidence[]) => {
+    const counts = new Map<string, { count: number; representative: TextEvidence }>();
+    for (const t of texts) {
+      const key = textKey(t);
+      const entry = counts.get(key);
+      if (entry) entry.count += 1;
+      else counts.set(key, { count: 1, representative: t });
+    }
+    return counts;
+  };
+  const prevTextCounts = countTexts(previous.texts);
+  const currTextCounts = countTexts(current.texts);
+  const addedTexts: TextEvidence[] = [];
+  for (const [key, entry] of currTextCounts) {
+    const excess = entry.count - (prevTextCounts.get(key)?.count ?? 0);
+    for (let i = 0; i < excess; i += 1) addedTexts.push(entry.representative);
+  }
+  const removedTexts: SnapshotDiff['removedTexts'] = [];
+  if (!current.truncatedTexts) {
+    for (const [key, entry] of prevTextCounts) {
+      const deficit = entry.count - (currTextCounts.get(key)?.count ?? 0);
+      for (let i = 0; i < deficit; i += 1) removedTexts.push({ frame: entry.representative.frame, role: entry.representative.role, text: entry.representative.text });
+    }
+  }
 
   return {
     urlChanged: previous.url !== current.url,
@@ -180,6 +202,7 @@ export function diffSnapshots(previous: Snapshot | undefined, current: Snapshot)
     changedElements,
     addedTexts,
     removedTexts,
+    incompleteComparison: Boolean(previous.truncatedElements || previous.truncatedTexts || current.truncatedElements || current.truncatedTexts),
     summary: {
       addedElements: addedElements.length,
       removedElements: removedElements.length,
