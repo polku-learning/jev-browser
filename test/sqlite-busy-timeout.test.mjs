@@ -110,29 +110,32 @@ test('WAL mode transition recovers from immediate SQLITE_BUSY contention and fai
   const dbPath = join(dir, 'contended.sqlite');
   const cache = new SqliteDecisionCache(dbPath);
   const blocker = new DatabaseSync(dbPath);
+  let holder = null;
+  let lockedCache = null;
+  let releaseTimer = null;
   t.after(async () => {
+    if (releaseTimer !== null) {
+      clearTimeout(releaseTimer);
+    }
+    try { holder?.close(); } catch {}
+    await lockedCache?.close().catch(() => undefined);
     try { blocker.close(); } catch {}
     await cache.close().catch(() => undefined);
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   blocker.exec('PRAGMA busy_timeout = 5000;');
   blocker.exec('BEGIN; CREATE TABLE seed(x INTEGER); INSERT INTO seed VALUES (1);');
-  const releaseTimer = setTimeout(() => {
+  releaseTimer = setTimeout(() => {
     blocker.exec('COMMIT;');
   }, 150);
-  t.after(() => clearTimeout(releaseTimer));
 
   await cache.set('after-contention', { answers: { a: { choice: 'ok', confidence: 1 } }, model: 'm' });
   assert.equal((await cache.get('after-contention'))?.answers?.a?.choice, 'ok');
 
   const lockedPath = join(dir, 'exclusive-locked.sqlite');
-  const lockedCache = new SqliteDecisionCache(lockedPath);
-  const holder = new DatabaseSync(lockedPath);
-  t.after(async () => {
-    try { holder.close(); } catch {}
-    await lockedCache.close().catch(() => undefined);
-  });
+  lockedCache = new SqliteDecisionCache(lockedPath);
+  holder = new DatabaseSync(lockedPath);
   holder.exec('BEGIN EXCLUSIVE; CREATE TABLE hold(x INTEGER);');
   const started = Date.now();
   await assert.rejects(
