@@ -16,10 +16,10 @@ export function actionCandidates(snapshot: Snapshot, values: Record<string, stri
       if ((target.options?.length ?? 0) > Math.min(64,limit)) { add({kind:'select',target,deferred:true}); continue; }
       for (const option of target.options ?? []) if (!option.disabled && (!option.selected || target.multiple))
         add({ kind: option.selected ? 'deselect' : 'select', target, option: { index: option.index, label: option.label, value: option.value } });
-    } else if (['checkbox', 'radio', 'switch'].includes(target.role)) {
+    } else if (['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(target.role)) {
       if (typeof target.checked !== 'boolean') add({ kind: 'click', target });
       else if (!target.checked) add({ kind: 'check', target });
-      else if (target.role !== 'radio') add({ kind: 'uncheck', target });
+      else if (target.role !== 'radio' && target.role !== 'menuitemradio') add({ kind: 'uncheck', target });
     } else if (target.fillable) {
       if (!target.readOnly) for (const valueKey of Object.keys(values)) add({ kind: 'fill', target, valueKey });
       add({ kind: 'press', target, key: 'Enter' });

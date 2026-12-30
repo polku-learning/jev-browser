@@ -68,6 +68,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
   }
 
   const boundInputs = inputs.filter(item => item.ref);
+  const submitterRef = action.target ? observed.refs.get(action.target.id) : undefined;
   const requiredCandidates = authority.form
     ? observed.data.elements
         .filter(el => el.required && el.fillable && !el.disabled && !el.readOnly)
@@ -75,6 +76,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
     : [];
   const preCheck = await inspectCommitForm({
     form: authority.form,
+    submitter: submitterRef,
     bound: boundInputs.map(item => item.ref!),
     required: requiredCandidates.map(entry => entry.ref),
   });
@@ -86,16 +88,18 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
   }
 
   // A changed value is repairable drift, not a rejection of the supplied value.
-  for (const input of boundInputs) {
-    const expected = inputAction(input, input.ref!.info);
-    const current = preCheck.states.get(input.ref!);
-    if (expected && current && matchesControl(current, expected.expected) && !current.valid) {
-      return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
+  if (!preCheck.noValidate) {
+    for (const input of boundInputs) {
+      const expected = inputAction(input, input.ref!.info);
+      const current = preCheck.states.get(input.ref!);
+      if (expected && current && matchesControl(current, expected.expected) && !current.valid) {
+        return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
+      }
     }
   }
 
   // Ask about only the remaining required fields, rather than doubling every binding question.
-  const unbound = preCheck.unboundIndices.map(index => requiredCandidates[index]!);
+  const unbound = preCheck.noValidate ? [] : preCheck.unboundIndices.map(index => requiredCandidates[index]!);
 
   const repeats: { target: ElementInfo; ref: ElementRef; input: InputBinding; operation: ReturnType<typeof inputAction> }[] = [];
   if (unbound.length && inputs.length) {
@@ -130,6 +134,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
   const finalCheck = repeats.length
     ? await inspectCommitForm({
         form: authority.form,
+        submitter: submitterRef,
         bound: inputs.filter(item => !deferred.has(item) && item.ref).map(item => item.ref!),
         extra: repeats.map(item => item.ref),
       })
@@ -156,7 +161,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
     if (!expected || !current || !matchesControl(current, expected.expected)) {
       input.applied = false;
       drift = true;
-    } else if (!current.valid) {
+    } else if (!finalCheck.noValidate && !current.valid) {
       return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
     }
   }

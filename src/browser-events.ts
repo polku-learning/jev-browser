@@ -228,6 +228,7 @@ export class BrowserEvents {
     return dismissed;
   }
   protected async target(args: { target?: string; ref?: string; frame?: number }): Promise<Target> {
+    if (args.target && args.ref) throw new BrowserError('INVALID_ARGUMENT', 'Provide either ref or target, not both.');
     const target = args.target ?? args.ref;
     if (!target) throw new BrowserError('INVALID_ARGUMENT', 'An element reference or selector is required.');
     return this.host.resolve(target, args.frame);

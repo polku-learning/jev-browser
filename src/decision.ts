@@ -56,10 +56,16 @@ const wireResult = z.object({
 });
 /** The whole-request budget shared by every decision call, measured on the wire form. */
 export const DECISION_REQUEST_BYTES = 128 * 1024;
+const isDomObservationMeta = (value: Record<string, DecisionJson>): boolean =>
+  value.frame === 0 &&
+  typeof value.context === 'string' &&
+  ((typeof value.role === 'string' && (typeof value.id === 'string' || typeof value.sourceId === 'string')) ||
+    Array.isArray(value.textIds) ||
+    Array.isArray(value.sources));
 const omitMainFrame = (value: DecisionJson): void => {
   if (Array.isArray(value)) { for (const item of value) omitMainFrame(item); return; }
   if (typeof value !== 'object' || value === null) return;
-  if (value.frame === 0) delete value.frame;
+  if (isDomObservationMeta(value)) delete value.frame;
   for (const child of Object.values(value)) omitMainFrame(child);
 };
 /**

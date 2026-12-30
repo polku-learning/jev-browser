@@ -158,27 +158,6 @@ function composedText(root: Node, skipTags: ReadonlySet<string> = NON_CONTENT_TA
 
 export function readFrameContent(): FrameContentResult {
   const headings: string[] = [];
-  const headingRoot = document.body ?? document.documentElement;
-  if (headingRoot) {
-    const visitedHeadings = new Set<Node>();
-    const walkHeadings = (node: Node): void => {
-      if (headings.length >= 20 || visitedHeadings.has(node)) return;
-      visitedHeadings.add(node);
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const el = node as Element;
-      if (NON_CONTENT_TAGS.has(el.tagName)) return;
-      const style = window.getComputedStyle(el);
-      if (isSubtreeHidden(el, style)) return;
-      if (isElementVisible(style) && TOP_HEADING_TAG_RE.test(el.tagName)) {
-        const headingText = composedText(el);
-        if (headingText) headings.push(headingText);
-        return;
-      }
-      for (const child of composedChildren(el)) walkHeadings(child);
-    };
-    walkHeadings(headingRoot);
-  }
-
   const root = selectReadRoot();
   const parts: string[] = [];
   if (root) {
@@ -201,7 +180,10 @@ export function readFrameContent(): FrameContentResult {
       if (selfVisible && HEADING_TAG_RE.test(el.tagName)) {
         const level = Number(el.tagName[1]);
         const headingText = composedText(el);
-        if (headingText) parts.push(`\n${'#'.repeat(level)} ${headingText}\n`);
+        if (headingText) {
+          if (headings.length < 20 && TOP_HEADING_TAG_RE.test(el.tagName)) headings.push(headingText);
+          parts.push(`\n${'#'.repeat(level)} ${headingText}\n`);
+        }
         return;
       }
       for (const child of composedChildren(el)) walk(child, selfVisible);
