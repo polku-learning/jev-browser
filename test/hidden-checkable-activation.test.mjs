@@ -404,6 +404,32 @@ describe('Hidden checkable visible-label activation', () => {
     assert.equal(await page.locator('#enabled-check').isChecked(), true);
   });
 
+  test('a later safe label activates a hidden checkable when the first label contains only a link', async t => {
+    const engine = scriptedEngine(criteria => findChoiceByName(criteria, 'Multi-label activation', 'check'));
+    const { core, page } = await openFixture(t, engine);
+    await page.evaluate(() => {
+      document.querySelector('main').insertAdjacentHTML('beforeend', `
+        <input id="multi-label-check" type="checkbox" class="sr-only" aria-label="Multi-label activation">
+        <label for="multi-label-check" style="display:block;width:240px;height:32px;padding:0">
+          <a href="#incorrect-help" style="display:block;width:240px;height:32px">Help</a>
+        </label>
+        <label for="multi-label-check" class="custom-label">Toggle</label>
+      `);
+    });
+    const target = page.locator('#multi-label-check');
+    await core.native({ command: 'check', target: '#multi-label-check', checked: true });
+    assert.equal(await target.isChecked(), true);
+    await core.native({ command: 'click', target: '#multi-label-check' });
+    assert.equal(await target.isChecked(), false);
+    await core.native({ command: 'fill_form', fields: [{ target: '#multi-label-check', type: 'checkbox', value: true }] });
+    assert.equal(await target.isChecked(), true);
+    await core.native({ command: 'check', target: '#multi-label-check', checked: false });
+    const act = await core.act('Check Multi-label activation');
+    assert.equal(act.status, 'executed');
+    assert.equal(await target.isChecked(), true);
+    assert.equal(await page.evaluate(() => location.hash), '', 'no operation may follow the unrelated help link');
+  });
+
   test('modal covering visible <label> still fails with TARGET_OBSCURED across native and act', async t => {
     const engine = scriptedEngine(criteria => findChoiceByName(criteria, 'Pattern 1 SR For', 'check'));
     const { core, page } = await openFixture(t, engine);

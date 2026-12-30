@@ -141,6 +141,44 @@ test('readPage retries rather than mixing old content with a new SPA route', asy
   assert.doesNotMatch(result.text, /Old main/);
 });
 
+test('readPage retries a same-route replacement of a previously read iframe', async t => {
+  const server = await httpServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (req.url === '/old-child') {
+      res.end('<main><h2>Old child details</h2></main>');
+    } else if (req.url === '/trigger') {
+      res.end(`<main><h2>Trigger heading</h2><script>
+        const node = document.createTextNode('Trigger marker');
+        Object.defineProperty(node, 'textContent', { get() {
+          if (parent.__armed && !parent.__swapped) {
+            parent.__swapped = true;
+            const replacement = parent.document.createElement('iframe');
+            replacement.srcdoc = '<main><h2>Replacement child details</h2><p>Replacement body</p></main>';
+            parent.document.getElementById('old-child').replaceWith(replacement);
+          }
+          return parent.__swapped ? 'Trigger marker new' : 'Trigger marker stable';
+        }});
+        document.querySelector('main').appendChild(node);
+      </script></main>`);
+    } else {
+      res.end('<title>Same route</title><main><h1>Main heading</h1><iframe id="old-child" src="/old-child"></iframe><iframe src="/trigger"></iframe></main>');
+    }
+  });
+  t.after(() => server.close());
+  const { page, core } = await setupBrowser(t);
+  await page.goto(`${server.url}/main`);
+  const stable = await core.readPage();
+  assert.match(stable.text, /Old child details/);
+  assert.match(stable.text, /Trigger marker stable/);
+  await page.evaluate(() => { window.__armed = true; });
+  const result = await core.readPage({ timeoutMs: 3000 });
+  assert.equal(await page.evaluate(() => window.__swapped), true);
+  assert.equal(result.url, stable.url);
+  assert.match(result.text, /Replacement child details/);
+  assert.match(result.text, /Trigger marker new/);
+  assert.doesNotMatch(result.text, /Old child details/);
+});
+
 test('diagnose aggregates shadow DOM and iframe counts, modals, headings, and deepest activeElement', async t => {
   const server = await httpServer((req, res) => {
     res.setHeader('content-type', 'text/html; charset=utf-8');

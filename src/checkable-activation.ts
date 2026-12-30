@@ -15,7 +15,7 @@ interface CheckableState {
 
 interface ResolvedHiddenCheckable {
   input: ElementHandle<Element>;
-  label: ElementHandle<HTMLLabelElement>;
+  labels: ElementHandle<HTMLLabelElement>[];
   dispose: () => Promise<void>;
 }
 
@@ -73,23 +73,31 @@ async function resolveHiddenCheckable(
       return null;
     }
 
-    const labelJsHandle = await withDomRuntime(
+    const labelList = await withDomRuntime(
       frame,
-      dom => dom.evaluateHandle((runtime, el) => runtime.hiddenCheckableLabel(el), input),
+      dom => dom.evaluateHandle((runtime, el) => runtime.hiddenCheckableLabels(el), input),
       time.signal,
     );
-    const label = labelJsHandle.asElement() as ElementHandle<HTMLLabelElement> | null;
-    if (!label) {
-      await labelJsHandle.dispose().catch(() => undefined);
+    const labels: ElementHandle<HTMLLabelElement>[] = [];
+    try {
+      for (const handle of (await labelList.getProperties()).values()) {
+        const label = handle.asElement() as ElementHandle<HTMLLabelElement> | null;
+        if (label) labels.push(label);
+        else await handle.dispose().catch(() => undefined);
+      }
+    } finally {
+      await labelList.dispose().catch(() => undefined);
+    }
+    if (labels.length === 0) {
       await disposeOwned();
       return null;
     }
 
     return {
       input,
-      label,
+      labels,
       dispose: async () => {
-        await label.dispose().catch(() => undefined);
+        await Promise.allSettled(labels.map(label => label.dispose()));
         await disposeOwned();
       },
     };
@@ -181,12 +189,17 @@ async function findSafeLabelClickPosition(
 }
 
 async function clickResolvedLabel(
-  label: ElementHandle<HTMLLabelElement>,
+  labels: ElementHandle<HTMLLabelElement>[],
   options: ClickOptions,
 ): Promise<void> {
-  const position = options.position ?? (await findSafeLabelClickPosition(label));
-  if (position === null) throw new BrowserError('INVALID_ARGUMENT', 'The associated label has no safe clickable area outside its interactive content.');
-  await label.click(position ? { ...options, position } : options);
+  for (const label of labels) {
+    options.signal.throwIfAborted();
+    const position = options.position ?? (await findSafeLabelClickPosition(label));
+    if (position === null) continue;
+    await label.click(position ? { ...options, position } : options);
+    return;
+  }
+  throw new BrowserError('INVALID_ARGUMENT', 'The associated label has no safe clickable area outside its interactive content.');
 }
 
 async function readCheckableState(input: ElementHandle<Element>): Promise<CheckableState | null> {
@@ -230,7 +243,7 @@ export async function setCheckedOrActivateHiddenCheckable(
       time.signal.throwIfAborted();
     }
 
-    await clickResolvedLabel(resolved.label, time);
+    await clickResolvedLabel(resolved.labels, time);
     time.signal.throwIfAborted();
 
     let after = await readCheckableState(resolved.input);
@@ -240,7 +253,7 @@ export async function setCheckedOrActivateHiddenCheckable(
       !after.indeterminate &&
       after.checked !== desired
     ) {
-      await clickResolvedLabel(resolved.label, time);
+      await clickResolvedLabel(resolved.labels, time);
       time.signal.throwIfAborted();
       after = await readCheckableState(resolved.input);
     }
@@ -269,7 +282,7 @@ export async function clickOrActivateHiddenCheckable(
       await resolved.input.waitForElementState('enabled', { timeout: options.timeout });
       options.signal.throwIfAborted();
     }
-    await clickResolvedLabel(resolved.label, options);
+    await clickResolvedLabel(resolved.labels, options);
   } finally {
     await resolved.dispose();
   }

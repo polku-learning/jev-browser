@@ -187,23 +187,20 @@ export function visible(el: Element): boolean {
   return !inert(el) && !isInaccessible(el) && el.getClientRects().length > 0 && !isVisuallyHidden(el);
 }
 
-export function hiddenCheckableLabel(el: Element): HTMLLabelElement | null {
-  if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return null;
-  if (inert(el) || isInaccessible(el) || el.getClientRects().length === 0) return null;
-  if (visible(el)) return null;
+export function hiddenCheckableLabels(el: Element): HTMLLabelElement[] {
+  if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return [];
+  if (inert(el) || isInaccessible(el) || el.getClientRects().length === 0) return [];
+  if (visible(el)) return [];
   const parent = parentAcrossShadow(el);
-  if (parent && isVisuallyHidden(parent)) return null;
-  if (!el.labels) return null;
-  for (const label of Array.from(el.labels)) {
-    if (label instanceof HTMLLabelElement && label.control === el && visible(label) && getComputedStyle(label).pointerEvents !== 'none') {
-      return label;
-    }
-  }
-  return null;
+  if (parent && isVisuallyHidden(parent)) return [];
+  if (!el.labels) return [];
+  return Array.from(el.labels).filter(label =>
+    label instanceof HTMLLabelElement && label.control === el && visible(label) && getComputedStyle(label).pointerEvents !== 'none',
+  );
 }
 
 function isLabeledHiddenCheckable(el: Element): boolean {
-  return hiddenCheckableLabel(el) !== null;
+  return hiddenCheckableLabels(el).length > 0;
 }
 
 export function controlVisible(el: Element): boolean {

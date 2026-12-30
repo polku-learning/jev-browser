@@ -298,4 +298,4 @@ export {
   type FrameContentResult,
   type FrameDiagnosticsResult,
 } from './dom-inspect.js';
-export { hiddenCheckableLabel } from './dom-visibility.js';
+export { hiddenCheckableLabels } from './dom-visibility.js';
