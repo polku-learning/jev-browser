@@ -333,3 +333,76 @@ test('design_audit compares equivalent rgba and CSS Color 4 sRGB foregrounds and
   assert.deepEqual(issues.map(i => i.selector), ['#rgb','#srgb','#rgb-bg','#srgb-bg']);
   for (const issue of issues) assert.match(issue.message, /2\.85:1/);
 });
+
+test('design_audit observes composed text and the real clipping edge even without scroll overflow (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{margin:0;color:#111;background:white;font:16px/20px sans-serif}.clip{width:140px;height:25px;overflow:hidden}</style>
+    <div id="shadow-host" class="clip"></div>
+    <div id="slot-host" class="clip">
+      <span slot="active" id="slotted" style="display:block">This slotted label is too long to fit the clipping owner and wraps.</span>
+      <span slot="unused" id="unassigned" style="font-size:8px;color:#aaa">Unassigned</span>
+    </div>
+    <p>Visible inline <span id="contents-text" style="display:contents;background:black;color:#aaa;font-size:8px">次</span> text</p>
+    <div id="negative-left" class="clip" style="white-space:nowrap;width:160px"><span id="negtext" style="position:relative;left:-30px">Ordinary label</span></div>
+    <div id="float-parent" class="clip"><span id="floater" style="position:fixed;left:260px;top:180px">Visible fixed callout</span></div>
+    <div id="scroll" style="width:140px;height:25px;overflow:auto"><span id="scroll-text" style="display:block;margin-top:65px;font-size:8px;color:#aaa">Reachable scrolling label</span></div>
+    <div id="outer-clip" style="width:140px;height:8px;overflow:hidden"><div id="inner-clip" style="width:60px;height:20px;overflow:hidden;white-space:nowrap">Nested horizontal overflow</div></div>
+    <div id="clamp-parent" style="width:140px;height:20px;overflow:hidden"><div id="intentional-clamp" style="width:140px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical">An intentional one-line clamp clips the later lines of this long text without creating a second warning.</div></div>
+  `);
+  const facts = await page.evaluate(() => {
+    const shadowHost = document.getElementById('shadow-host');
+    const root = shadowHost.attachShadow({ mode: 'open' });
+    root.innerHTML = '<span style="display:block">Ordinary long shadow contents text which must wrap into multiple lines.</span>';
+    document.getElementById('slot-host').attachShadow({ mode: 'open' }).innerHTML = '<slot name="active"></slot>';
+    const measure = (owner, text) => {
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const box = owner.getBoundingClientRect(), r = range.getBoundingClientRect();
+      return {
+        ownerBottom: box.bottom, ownerLeft: box.left, textBottom: r.bottom, textLeft: r.left,
+        textHeight: r.height, boxHeight: box.height, textWidth: r.width,
+        scrollHeight: owner.scrollHeight, clientHeight: owner.clientHeight,
+        scrollWidth: owner.scrollWidth, clientWidth: owner.clientWidth,
+      };
+    };
+    const contents = document.getElementById('contents-text');
+    const negative = document.getElementById('negative-left');
+    const floater = document.getElementById('floater');
+    const floated = floater.getBoundingClientRect();
+    return {
+      shadow: measure(shadowHost, root.querySelector('span')),
+      slot: measure(document.getElementById('slot-host'), document.getElementById('slotted')),
+      unassigned: measure(document.getElementById('slot-host'), document.getElementById('unassigned')),
+      contents: measure(contents, contents),
+      negative: measure(negative, document.getElementById('negtext')),
+      visibleFloater: document.elementFromPoint(floated.left + floated.width / 2, floated.top + floated.height / 2) === floater,
+      inner: measure(document.getElementById('inner-clip'), document.getElementById('inner-clip')),
+      outer: measure(document.getElementById('outer-clip'), document.getElementById('inner-clip')),
+    };
+  });
+  assert.ok(facts.shadow.textBottom > facts.shadow.ownerBottom);
+  assert.ok(facts.slot.textBottom > facts.slot.ownerBottom);
+  assert.equal(facts.unassigned.textWidth, 0);
+  assert.equal(facts.contents.boxHeight, 0);
+  assert.ok(facts.contents.textWidth > 0 && facts.contents.textHeight > 0);
+  assert.ok(facts.negative.textLeft < facts.negative.ownerLeft - 3);
+  assert.equal(facts.negative.scrollWidth, facts.negative.clientWidth);
+  assert.equal(facts.visibleFloater, true);
+  assert.ok(facts.inner.scrollWidth > facts.inner.clientWidth);
+  assert.ok(facts.outer.textBottom > facts.outer.ownerBottom + 3);
+  const result = await runDesignAudit(page);
+  const warnings = result.runs[0].issues;
+  assert.deepEqual({
+    clipped: warnings.filter(i => i.kind === 'text_clipped').map(i => [i.selector, i.message.includes('horizontally') ? 'x' : 'y']),
+    tiny: warnings.filter(i => i.kind === 'tiny_font').map(i => i.selector),
+    contrast: warnings.filter(i => i.kind === 'low_contrast').map(i => i.selector),
+  }, {
+    clipped: [['#shadow-host','y'],['#slot-host','y'],['#negative-left','x'],['#outer-clip','y'],['#inner-clip','x']],
+    tiny: ['#contents-text','#scroll-text'],
+    contrast: ['#contents-text','#scroll-text'],
+  });
+});
