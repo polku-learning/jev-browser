@@ -29,12 +29,17 @@ async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
   if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
   const sqlite = await import('node:sqlite') as unknown as NodeSqliteModule;
   const db = new sqlite.DatabaseSync(filePath);
-  db.exec('PRAGMA busy_timeout = 5000;');
-  if (filePath !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-    hardenFilePermissionsSync(filePath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    if (filePath !== ':memory:') {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      hardenFilePermissionsSync(filePath);
+    }
+    return db;
+  } catch (error) {
+    try { db.close(); } catch { /* best effort */ }
+    throw error;
   }
-  return db;
 }
 
 interface DecisionCacheHandle {
@@ -71,19 +76,29 @@ export class SqliteDecisionCache implements DecisionCacheStore {
   private async handle(): Promise<DecisionCacheHandle> {
     if (this.closed) throw new Error('SqliteDecisionCache is closed.');
     if (!this.handlePromise) {
-      this.handlePromise = openWalDatabase(this.filePath).then(db => {
-        db.exec(
-          'CREATE TABLE IF NOT EXISTS decision_cache (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);' +
-          'CREATE INDEX IF NOT EXISTS idx_decision_cache_updated_at ON decision_cache(updated_at);',
-        );
-        return {
-          db,
-          getStmt: db.prepare('SELECT payload FROM decision_cache WHERE cache_key = ?'),
-          setStmt: db.prepare('INSERT OR REPLACE INTO decision_cache (cache_key, payload, updated_at) VALUES (?, ?, ?)'),
-          countStmt: db.prepare('SELECT COUNT(*) AS n FROM decision_cache'),
-          pruneStmt: db.prepare('DELETE FROM decision_cache WHERE updated_at < ?'),
-        };
+      const pending = openWalDatabase(this.filePath).then(db => {
+        try {
+          db.exec(
+            'CREATE TABLE IF NOT EXISTS decision_cache (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);' +
+            'CREATE INDEX IF NOT EXISTS idx_decision_cache_updated_at ON decision_cache(updated_at);',
+          );
+          return {
+            db,
+            getStmt: db.prepare('SELECT payload FROM decision_cache WHERE cache_key = ?'),
+            setStmt: db.prepare('INSERT OR REPLACE INTO decision_cache (cache_key, payload, updated_at) VALUES (?, ?, ?)'),
+            countStmt: db.prepare('SELECT COUNT(*) AS n FROM decision_cache'),
+            pruneStmt: db.prepare('DELETE FROM decision_cache WHERE updated_at < ?'),
+          };
+        } catch (error) {
+          try { db.close(); } catch { /* best effort */ }
+          throw error;
+        }
       });
+      const wrapped = pending.catch(error => {
+        if (this.handlePromise === wrapped) this.handlePromise = undefined;
+        throw error;
+      });
+      this.handlePromise = wrapped;
     }
     return this.handlePromise;
   }
@@ -144,21 +159,31 @@ export class SqliteTrajectoryStore implements TrajectoryStore {
   private async handle(): Promise<TrajectoryStoreHandle> {
     if (this.closed) throw new Error('SqliteTrajectoryStore is closed.');
     if (!this.handlePromise) {
-      this.handlePromise = openWalDatabase(this.filePath).then(db => {
-        db.exec(
-          'CREATE TABLE IF NOT EXISTS trajectories (traj_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);' +
-          'CREATE INDEX IF NOT EXISTS idx_trajectories_updated_at ON trajectories(updated_at);',
-        );
-        return {
-          db,
-          getStmt: db.prepare('SELECT payload FROM trajectories WHERE traj_key = ?'),
-          setStmt: db.prepare('INSERT OR REPLACE INTO trajectories (traj_key, payload, updated_at) VALUES (?, ?, ?)'),
-          listStmt: db.prepare('SELECT payload FROM trajectories ORDER BY updated_at DESC'),
-          deleteStmt: db.prepare('DELETE FROM trajectories WHERE traj_key = ?'),
-          countStmt: db.prepare('SELECT COUNT(*) AS n FROM trajectories'),
-          pruneStmt: db.prepare('DELETE FROM trajectories WHERE updated_at < ?'),
-        };
+      const pending = openWalDatabase(this.filePath).then(db => {
+        try {
+          db.exec(
+            'CREATE TABLE IF NOT EXISTS trajectories (traj_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);' +
+            'CREATE INDEX IF NOT EXISTS idx_trajectories_updated_at ON trajectories(updated_at);',
+          );
+          return {
+            db,
+            getStmt: db.prepare('SELECT payload FROM trajectories WHERE traj_key = ?'),
+            setStmt: db.prepare('INSERT OR REPLACE INTO trajectories (traj_key, payload, updated_at) VALUES (?, ?, ?)'),
+            listStmt: db.prepare('SELECT payload FROM trajectories ORDER BY updated_at DESC'),
+            deleteStmt: db.prepare('DELETE FROM trajectories WHERE traj_key = ?'),
+            countStmt: db.prepare('SELECT COUNT(*) AS n FROM trajectories'),
+            pruneStmt: db.prepare('DELETE FROM trajectories WHERE updated_at < ?'),
+          };
+        } catch (error) {
+          try { db.close(); } catch { /* best effort */ }
+          throw error;
+        }
       });
+      const wrapped = pending.catch(error => {
+        if (this.handlePromise === wrapped) this.handlePromise = undefined;
+        throw error;
+      });
+      this.handlePromise = wrapped;
     }
     return this.handlePromise;
   }
