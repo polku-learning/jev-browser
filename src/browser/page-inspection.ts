@@ -5,6 +5,7 @@ import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
 import { publicURL, runJevDomInFrame, type Captured } from '../observation.js';
 import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from '../perf-audit.js';
+import type { Operation } from './shared.js';
 import type {
   DiagnoseResult,
   FindElementsQuery,
@@ -227,23 +228,30 @@ export async function executeWebMcp(
 export async function runPerfAuditOp(
   host: {
     page: () => Page;
-    native: (command: NativeCommand, options: OperationOptions) => Promise<Record<string, unknown>>;
-    exclusive: <T>(options: OperationOptions, fn: () => Promise<T>, command?: string) => Promise<T>;
+    native: (command: NativeCommand, operation: Operation) => Promise<Record<string, unknown>>;
+    exclusive: <T>(options: OperationOptions, fn: (operation: Operation) => Promise<T>, command?: string) => Promise<T>;
     getPreviousPerfAudit: () => PerfAuditResult | undefined;
     setPreviousPerfAudit: (result: PerfAuditResult) => void;
   },
   options: OperationOptions & PerfAuditOptions,
 ): Promise<PerfAuditResult> {
-  const consoleRes = await host.native({ command: 'console_messages', level: 'error' }, options).catch(() => ({ messages: [] }));
-  const consoleErrors = ((consoleRes.messages as Array<{ text?: string }> | undefined) ?? []).map(m => String(m.text ?? '')).filter(Boolean);
-  const netRes = await host.native({ command: 'network_requests' }, options).catch(() => ({ requests: [] }));
-  const failedRequests = ((netRes.requests as Array<{ url: string; method?: string; status?: number; failure?: string }> | undefined) ?? []).filter(
-    r => (typeof r.status === 'number' && r.status >= 400) || Boolean(r.failure),
-  );
   return host.exclusive(
     options,
-    async () => {
-      const result = await runPerfAudit(host.page(), options, host.getPreviousPerfAudit(), { consoleErrors, failedRequests });
+    async operation => {
+      const result = await runPerfAudit(host.page(), options, host.getPreviousPerfAudit(), async () => {
+        // A caller-denied observation is unavailable; do not make up an empty buffer or read it anyway.
+        const read = (command: NativeCommand) => host.native(command, operation).catch(error => {
+          if (error instanceof BrowserError && error.code === 'ACTION_DENIED') return undefined;
+          throw error;
+        });
+        const consoleRes = await read({ command: 'console_messages', level: 'error' });
+        const consoleErrors = (consoleRes?.messages as Array<{ text?: string }> | undefined)?.map(m => String(m.text ?? '')).filter(Boolean);
+        const netRes = await read({ command: 'network_requests' });
+        const failedRequests = (netRes?.requests as Array<{ url: string; method?: string; status?: number; failure?: string }> | undefined)?.filter(
+          r => (typeof r.status === 'number' && r.status >= 400) || Boolean(r.failure),
+        );
+        return { consoleErrors, failedRequests };
+      });
       host.setPreviousPerfAudit(result);
       return result;
     },
