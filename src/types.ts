@@ -304,6 +304,7 @@ export interface DiagnoseResult {
   modals: string[];
   headings: string[];
   activeElement: { tag: string; id: string; role: string; name: string } | null;
+  pageWide?: { counts: { forms: number; inputs: number; buttons: number; links: number; iframes: number; dialogs: number }; modals: string[]; headings: string[]; activeElement: { tag: string; id: string; role: string; name: string } | null };
   consoleErrors: unknown[];
   consoleWarnings: number;
   failedRequests: unknown[];

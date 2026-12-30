@@ -14,8 +14,11 @@ const quote = (s: string) => JSON.stringify(s);
 
 function locatorExpression(spec: SemanticLocatorSpec): string {
   const framePrefix = spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
+  const scopePrefix = spec.formName
+    ? `${framePrefix}.locator('form', { hasText: ${quote(redactString(spec.formName))} })`
+    : framePrefix;
   if (spec.role && spec.name) {
-    return `${framePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
+    return `${scopePrefix}.getByRole(${quote(redactString(spec.role))}, { name: ${quote(redactString(spec.name))}, exact: true })`;
   }
   if (spec.fieldName) {
     return `${framePrefix}.locator(${quote(`${spec.tag}[name=${JSON.stringify(redactString(spec.fieldName))}]`)})`;
@@ -65,6 +68,9 @@ function renderPointerHelper(helperName: string): string[] {
 }
 
 function stepToLine(step: TrajectoryStep, valuesVar: string, helperName: string): string {
+  if (step.locator?.context && !step.locator.formName && !step.locator.fieldName) {
+    return `// Ambiguous locator skipped: ${step.kind} ${step.locator.role} "${redactString(step.locator.name)}" is only disambiguated by recorded context "${redactString(step.locator.context)}"`;
+  }
   if (step.kind === 'scroll') {
     const dy = step.direction === 'up' ? -600 : 600;
     return `await page.mouse.wheel(0, ${dy});`;

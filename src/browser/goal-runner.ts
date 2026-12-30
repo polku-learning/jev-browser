@@ -301,8 +301,13 @@ async function executeGoalOp(
   };
 }
 
-export async function runGoalOp(host: GoalRunnerHost, instruction: string, options: RunOptions): Promise<RunResult> {
-  validateRunOptions(host.view, options);
+async function runGoalLifecycle(
+  host: GoalRunnerHost,
+  instruction: string,
+  options: RunOptions,
+  seed: RunSeed = {},
+  existingId?: string,
+): Promise<RunResult> {
   const networkSpecs: NetworkExpectation[] = options.expectNetwork
     ? Array.isArray(options.expectNetwork)
       ? options.expectNetwork
@@ -361,9 +366,10 @@ export async function runGoalOp(host: GoalRunnerHost, instruction: string, optio
         await validateScopeSyntax(host.page(), effectiveOptions.scope);
         return attachContinuation(
           host,
-          await executeGoalOp(host, operation, instruction, effectiveOptions),
+          await executeGoalOp(host, operation, instruction, effectiveOptions, seed),
           instruction,
           effectiveOptions,
+          existingId,
         );
       },
     );
@@ -404,6 +410,11 @@ export async function runGoalOp(host: GoalRunnerHost, instruction: string, optio
   return result;
 }
 
+export async function runGoalOp(host: GoalRunnerHost, instruction: string, options: RunOptions): Promise<RunResult> {
+  validateRunOptions(host.view, options);
+  return runGoalLifecycle(host, instruction, options);
+}
+
 export async function resumeGoalOp(
   host: GoalRunnerHost,
   continuationId: string,
@@ -435,11 +446,11 @@ export async function resumeGoalOp(
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   };
-  return host.exclusive(
-    { ...options, timeoutMs: options.timeoutMs ?? state.options.timeoutMs ?? host.options.timeoutMs ?? 60_000 },
-    async operation => {
-      await validateScopeSyntax(host.page(), runOptions.scope);
-      if (state.carried) {
+  const carried = state.carried;
+  if (carried) {
+    await host.exclusive(
+      { ...options, timeoutMs: options.timeoutMs ?? state.options.timeoutMs ?? host.options.timeoutMs ?? 60_000 },
+      async operation => {
         const observed = await capture(host.page(), {
           ...observationOptions(host.view(state.options)),
           scope: state.options.scope,
@@ -447,27 +458,21 @@ export async function resumeGoalOp(
           deadline: operation.deadline,
         });
         try {
-          if (state.carried.context !== JSON.stringify([observed.rawURL, observed.changeKeys])) {
+          if (carried.context !== JSON.stringify([observed.rawURL, observed.changeKeys])) {
             throw new BrowserError('CONTINUATION_CONTEXT_CHANGED', 'The paused wizard view changed; carried input cannot be reused.');
           }
         } finally {
           await observed.dispose();
         }
-      }
-      return attachContinuation(
-        host,
-        await executeGoalOp(host, operation, state.instruction, runOptions, {
-          resolutions: state.resolutions,
-          checkpoints: state.checkpoints,
-          checkpointedInputs: state.checkpointedInputs,
-          carriedInputs: state.carried?.inputPaths,
-          pendingUnknown: state.pendingUnknown,
-          verifiedActionKeys: state.verifiedActionKeys,
-        }),
-        state.instruction,
-        runOptions,
-        continuationId,
-      );
-    },
-  );
+      },
+    );
+  }
+  return runGoalLifecycle(host, state.instruction, runOptions, {
+    resolutions: state.resolutions,
+    checkpoints: state.checkpoints,
+    checkpointedInputs: state.checkpointedInputs,
+    carriedInputs: state.carried?.inputPaths,
+    pendingUnknown: state.pendingUnknown,
+    verifiedActionKeys: state.verifiedActionKeys,
+  }, continuationId);
 }
