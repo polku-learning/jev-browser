@@ -315,9 +315,9 @@ export async function runPerfAuditOp(
   );
 }
 
-async function collectDomDiagnostics(page: Page, capture?: Captured) {
-  const scopedFrames = capture && new Map([...capture.frames.values()].filter(frame => frame.roots?.length).map(frame => [frame.frame, frame]));
-  const pageFrames = scopedFrames ? [...scopedFrames.keys()] : page.frames();
+async function collectDomDiagnostics(page: Page, capture?: Captured, scoped = false) {
+  const capturedFrames = capture && new Map([...capture.frames.values()].filter(frame => !scoped || frame.roots?.length).map(frame => [frame.frame, frame]));
+  const pageFrames = capturedFrames ? [...capturedFrames.keys()] : page.frames();
   if (capture && (capture.page !== page || capture.rawURL !== page.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
   const mainFrame = page.mainFrame();
   let readyState = 'complete';
@@ -334,11 +334,18 @@ async function collectDomDiagnostics(page: Page, capture?: Captured) {
   let fallbackChildActive: FrameActiveElement | null = null;
 
   for (const frame of pageFrames) {
-    const scoped = scopedFrames?.get(frame);
-    if (scoped && (frame.isDetached() || scoped.rawURL !== frame.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope frame changed. Observe again.', { retryable: true });
-    const roots = scoped?.roots;
-    const stats = roots
-      ? await withDomRuntime(frame, dom => dom.evaluate((runtime, roots) => roots.every(root => root.isConnected) ? runtime.diagnoseFrame(roots) : null, roots))
+    const observedFrame = capturedFrames?.get(frame);
+    if (observedFrame && (frame.isDetached() || observedFrame.rawURL !== frame.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope frame changed. Observe again.', { retryable: true });
+    const stats = observedFrame
+      ? await withDomRuntime(frame, dom => {
+          // The DOM runtime owns document identity, even for navigation to the very same URL.
+          // Do not pass handles from a previous document to a newly created runtime.
+          if (dom !== observedFrame.runtimeHandle) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed observation document changed. Observe again.', { retryable: true });
+          return dom.evaluate((runtime, { roots, excludedRoots }) =>
+            [...(roots ?? []), ...(excludedRoots ?? [])].every(root => root.isConnected)
+              ? runtime.diagnoseFrame(roots, excludedRoots) : null,
+            { roots: observedFrame.roots, excludedRoots: observedFrame.excludedRoots });
+        })
       : (await runJevDomInFrame(page, frame, runtime => runtime.diagnoseFrame()))?.value;
     if (stats === null) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope roots changed. Observe again.', { retryable: true });
     if (!stats) continue;
@@ -394,11 +401,12 @@ export async function buildDiagnoseResult(
   const started = performance.now();
   const snap = await host.snapshot(options);
   const scoped = options.scope !== undefined;
+  const filtered = scoped || Boolean(options.exclude?.length);
   const { domInfo, scopedInfo } = await host.exclusive(options, async () => {
-    const capture = scoped ? host.snapshotCapture() : undefined;
-    if (scoped && capture?.data.id !== snap.id) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
+    const capture = filtered ? host.snapshotCapture() : undefined;
+    if (filtered && capture?.data.id !== snap.id) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
     const domInfo = await collectDomDiagnostics(host.page());
-    const scopedInfo = capture ? await collectDomDiagnostics(host.page(), capture) : domInfo;
+    const scopedInfo = capture ? await collectDomDiagnostics(host.page(), capture, scoped) : domInfo;
     return { domInfo, scopedInfo };
   }, 'diagnose');
   const consoleRes = await host.native({ command: 'console_messages', level: 'warning' }, options);
@@ -426,7 +434,7 @@ export async function buildDiagnoseResult(
     modals: scopedInfo.modals,
     headings: scopedInfo.headings,
     activeElement: scopedInfo.activeElement,
-    ...(scoped ? { pageWide: { counts: { frames: domInfo.frames, forms: domInfo.forms, inputs: domInfo.inputs, buttons: domInfo.buttons, links: domInfo.links, iframes: domInfo.iframes, dialogs: domInfo.dialogs }, modals: domInfo.modals, headings: domInfo.headings, activeElement: domInfo.activeElement } } : {}),
+    ...(filtered ? { pageWide: { counts: { frames: domInfo.frames, forms: domInfo.forms, inputs: domInfo.inputs, buttons: domInfo.buttons, links: domInfo.links, iframes: domInfo.iframes, dialogs: domInfo.dialogs }, modals: domInfo.modals, headings: domInfo.headings, activeElement: domInfo.activeElement } } : {}),
     consoleErrors,
     consoleWarnings,
     failedRequests,

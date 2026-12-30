@@ -17,6 +17,17 @@ export function parentAcrossShadow(el: Element): Element | null {
   return root instanceof ShadowRoot ? root.host : null;
 }
 
+/** Membership in captured roots, including descendants inside their open shadow trees. */
+export function withinSemanticRoots(el: Element, roots: Element[]): boolean {
+  let node: Element | null = el;
+  while (node) {
+    if (roots.some(root => root === node || root.contains(node))) return true;
+    const root = node.getRootNode();
+    node = root instanceof ShadowRoot ? root.host : null;
+  }
+  return false;
+}
+
 export function inert(el: Element): boolean {
   let cur: Element | null = el;
   while (cur) {

@@ -77,3 +77,72 @@ test('scoped diagnose counts passive visible dialogs, exact roots, and separates
   assert.equal(empty.activeElement, null);
   assert.equal(empty.pageWide.activeElement?.id, 'outside');
 });
+
+test('diagnose respects captured exclusions in scoped and whole-page observations', async t => {
+  const server = await httpServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(`<!doctype html><main><section id="editor"><h2>Editor heading<span class="noise">Noise fragment</span></h2>
+      <form><button type="button">Keep</button></form>
+      <div class="noise"><h2>Noise heading</h2><form><input id="noise-name"><button type="button">Noise</button></form><div role="dialog" aria-label="Noise dialog"><p>Excluded</p></div></div>
+      <div id="shadow"></div>
+      </section><aside><h2>Outside</h2></aside></main>
+      <script>document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<h3>Shadow heading</h3><form><input id="shadow-name" aria-label="Shadow name"><button type="button">Shadow save</button></form>';</script>`);
+  });
+  t.after(() => server.close());
+  const { page, core } = await setupBrowser(t);
+  await core.goto(server.url);
+  await page.locator('#noise-name').focus();
+
+  const scoped = await core.diagnose({ scope: '#editor', exclude: ['.noise'] });
+  assert.equal(scoped.counts.forms, 2);
+  assert.equal(scoped.counts.buttons, 2);
+  assert.equal(scoped.counts.inputs, 1);
+  assert.equal(scoped.counts.dialogs, 0);
+  assert.deepEqual(scoped.headings, ['Editor heading', 'Shadow heading']);
+  assert.deepEqual(scoped.modals, []);
+  assert.equal(scoped.activeElement, null);
+  assert.equal(scoped.pageWide.activeElement?.id, 'noise-name');
+  assert.equal(scoped.pageWide.counts.forms, 3);
+  assert.equal(scoped.pageWide.counts.dialogs, 1);
+  assert.deepEqual(scoped.pageWide.modals, ['Noise dialog']);
+
+  const filtered = await core.diagnose({ exclude: ['.noise', '#shadow'] });
+  assert.equal(filtered.counts.forms, 1);
+  assert.equal(filtered.counts.buttons, 1);
+  assert.equal(filtered.counts.dialogs, 0);
+  assert.deepEqual(filtered.headings, ['Editor heading', 'Outside']);
+  assert.deepEqual(filtered.modals, []);
+  assert.equal(filtered.activeElement, null);
+  assert.equal(filtered.pageWide.counts.forms, 3);
+
+  const whollyExcluded = await core.diagnose({ scope: '#editor', exclude: ['#editor'] });
+  assert.equal(whollyExcluded.counts.forms, 0);
+  assert.deepEqual(whollyExcluded.headings, []);
+  assert.deepEqual(whollyExcluded.modals, []);
+  assert.equal(whollyExcluded.pageWide.counts.forms, 3);
+});
+
+test('diagnose rejects a replaced observation document even when the URL and selectors are unchanged', async t => {
+  const server = await httpServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end('<!doctype html><main><section id="editor"><h2>Editor heading</h2><form><button type="button">Keep</button></form><p class="noise">Noise</p></section></main>');
+  });
+  t.after(() => server.close());
+  const { page, core } = await setupBrowser(t);
+  await core.goto(server.url);
+  const snapshot = core.snapshot.bind(core);
+  core.snapshot = async options => {
+    const snap = await snapshot(options);
+    await page.reload();
+    return snap;
+  };
+  await assert.rejects(core.diagnose({ scope: '#editor' }), { code: 'STALE_SNAPSHOT', retryable: true });
+  await assert.rejects(core.diagnose({ exclude: ['.noise'] }), { code: 'STALE_SNAPSHOT', retryable: true });
+
+  core.snapshot = async options => {
+    const snap = await snapshot(options);
+    await page.locator('#editor').evaluate(el => { el.outerHTML = '<section id="editor"><h2>New editor heading</h2></section>'; });
+    return snap;
+  };
+  await assert.rejects(core.diagnose({ scope: '#editor' }), { code: 'STALE_SNAPSHOT', retryable: true });
+});
