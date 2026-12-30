@@ -110,6 +110,22 @@ test('design_audit does not assign uncomposited contrast through painted blend g
   assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector), ['#normal', '#contents']);
 });
 
+test('design_audit keeps ordinary contrast for the root canvas with a blend declaration (#320)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>html{background:white}body{margin:0;background:white}
+      .panel{background:#fff;color:#0f0;margin:0;width:280px;height:40px;font:bold 24px/40px monospace}</style>
+    <p id=rootText class=panel>MMMMMMMM Root</p>
+  `);
+  const lowContrast = async () => (await runDesignAudit(page, { maxIssues: 100 })).runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector);
+  assert.deepEqual(await lowContrast(), ['#rootText']);
+  await page.evaluate(() => { document.documentElement.style.mixBlendMode = 'multiply'; });
+  assert.deepEqual(await lowContrast(), ['#rootText']);
+});
+
 test('design_audit keeps backing gradient under outer group opacity inconclusive (#320)', async t => {
   const browser = await fixtureBrowser();
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
