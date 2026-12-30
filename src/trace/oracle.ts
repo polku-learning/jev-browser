@@ -268,9 +268,19 @@ export interface OracleCheckParams {
   readonly signal?: AbortSignal;
 }
 
+/** A capability known before the step executes, not a verdict about its future outcome. */
+export function missingOracleMessage({
+  adapter, phase, stepIndex, expectedState, requireOracle,
+}: Pick<OracleCheckParams, 'adapter' | 'phase' | 'stepIndex' | 'expectedState' | 'requireOracle'>): string | undefined {
+  if (!requireOracle || typeof adapter.verify === 'function' || (typeof adapter.observe === 'function' && expectedState !== undefined)) {
+    return undefined;
+  }
+  const location = phase === 'init' ? 'init' : `step ${stepIndex}`;
+  return `No deterministic oracle verified ${location}: step omits \`state\` and \`adapter.verify\` is not configured. Provide \`step.state\`, \`adapter.verify\`, or pass \`{ allowUnverified: true }\` / \`{ requireOracle: false }\` to opt out.`;
+}
+
 export async function runDeterministicOracle(params: OracleCheckParams): Promise<TraceReplayFailure | undefined> {
-  const { adapter, trace, phase, stepIndex, step, actor, expectedState, browser, actors, completedSteps, requireOracle, signal } = params;
-  let verified = false;
+  const { adapter, trace, phase, stepIndex, step, actor, expectedState, browser, actors, completedSteps, signal } = params;
   const oracleCtx: TraceOracleContext = {
     phase,
     stepIndex,
@@ -305,8 +315,10 @@ export async function runDeterministicOracle(params: OracleCheckParams): Promise
       ...(collectActorUrls(actors) ? { urls: collectActorUrls(actors) } : {}),
     });
 
+  const missing = missingOracleMessage(params);
+  if (missing) return buildFailure(missing, undefined, []);
+
   if (typeof adapter.observe === 'function' && expectedState !== undefined) {
-    verified = true;
     try {
       const observedState = await adapter.observe(oracleCtx);
       if (adapter.compareState) {
@@ -347,7 +359,6 @@ export async function runDeterministicOracle(params: OracleCheckParams): Promise
   }
 
   if (typeof adapter.verify === 'function') {
-    verified = true;
     try {
       const verdict: unknown = await adapter.verify(oracleCtx);
       if (verdict !== undefined) {
@@ -403,15 +414,6 @@ export async function runDeterministicOracle(params: OracleCheckParams): Promise
     } catch (error) {
       return buildFailure(`Oracle verify failed: ${errorMessage(error)}`, undefined, []);
     }
-  }
-
-  if (!verified && requireOracle) {
-    const location = phase === 'init' ? 'init' : `step ${stepIndex}`;
-    return buildFailure(
-      `No deterministic oracle verified ${location}: step omits \`state\` and \`adapter.verify\` is not configured. Provide \`step.state\`, \`adapter.verify\`, or pass \`{ allowUnverified: true }\` / \`{ requireOracle: false }\` to opt out.`,
-      undefined,
-      [],
-    );
   }
 
   return undefined;
