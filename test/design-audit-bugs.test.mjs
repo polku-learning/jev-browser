@@ -272,3 +272,64 @@ test('design_audit alpha-composites foreground and ancestor background colors be
   assert.ok(!lowContrast.has('#white-on-tint'), 'white on rgba(255,255,255,0.2) over black (~12.63:1) must pass');
   assert.ok(!lowContrast.has('#gradient-bg'), 'unresolvable gradient background must not falsely fail');
 });
+
+test('design_audit attributes clipping to actual text fragments rather than unrelated decoration (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>
+      body { margin: 0; background: white; color: #111; font: 16px/20px sans-serif; }
+      .clip { width: 140px; height: 25px; overflow: hidden; }
+      .running { display: block; }
+    </style>
+    <div id="direct" class="clip">These words are intentionally long enough to wrap into two lines.</div>
+    <div id="decoration" class="clip">
+      <span class="running">Short caption</span><div aria-hidden="true" style="height:80px;background:#ddd"></div>
+    </div>
+    <div id="contents" class="clip"><span style="display:contents"><span class="running">Long rendered nested text must wrap onto a lower line which is clipped.</span></span></div>
+    <div id="fits" class="clip"><span class="running">Short caption</span></div>
+    <div id="scaled" class="clip" style="border:4px solid #ddd;transform:scale(.5);transform-origin:top left">Long scaled text also wraps well beyond its clipped content box.</div>
+  `);
+  const boxes = await page.evaluate(() => Object.fromEntries(['direct','decoration','contents','fits','scaled'].map(id => {
+    const owner = document.getElementById(id);
+    const text = owner.querySelector('.running') ?? owner;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    return [id, {
+      boxBottom: owner.getBoundingClientRect().bottom,
+      textBottom: range.getBoundingClientRect().bottom,
+      scroll: owner.scrollHeight,
+      client: owner.clientHeight,
+    }];
+  })));
+  assert.ok(boxes.direct.textBottom > boxes.direct.boxBottom);
+  assert.ok(boxes.decoration.scroll > boxes.decoration.client);
+  assert.ok(boxes.decoration.textBottom <= boxes.decoration.boxBottom);
+  assert.ok(boxes.contents.textBottom > boxes.contents.boxBottom);
+  assert.ok(boxes.fits.textBottom <= boxes.fits.boxBottom);
+  assert.ok(boxes.scaled.textBottom > boxes.scaled.boxBottom);
+  const result = await runDesignAudit(page);
+  assert.deepEqual(result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector), ['#direct','#contents','#scaled']);
+});
+
+test('design_audit compares equivalent rgba and CSS Color 4 sRGB foregrounds and backgrounds (#289)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => { await context.close(); await browser.close(); });
+  await page.setContent(`
+    <style>body{background:white; color:black; font:16px sans-serif}</style>
+    <p id="rgb" style="color:rgba(0,0,0,.4)">Equivalent solid foreground</p>
+    <p id="srgb" style="color:color(srgb 0 0 0 / .4)">Equivalent solid foreground</p>
+    <p id="rgb-bg" style="background:rgba(0,0,0,.4); color:white">Equivalent solid background</p>
+    <p id="srgb-bg" style="background:color(srgb 0 0 0 / .4); color:white">Equivalent solid background</p>
+    <p id="control" style="color:rgb(0,0,0)">Opaque black control</p>
+    <p id="gradient" style="background:linear-gradient(white,black);color:rgba(0,0,0,.4)">Unknown gradient contrast</p>
+  `);
+  const result = await runDesignAudit(page);
+  const issues = result.runs[0].issues.filter(i => i.kind === 'low_contrast');
+  assert.deepEqual(issues.map(i => i.selector), ['#rgb','#srgb','#rgb-bg','#srgb-bg']);
+  for (const issue of issues) assert.match(issue.message, /2\.85:1/);
+});

@@ -97,12 +97,17 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
     };
 
     const parseRgba = (color: string): [number, number, number, number] | null => {
-      const m = color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+%?))?\s*\)/i);
+      const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+%?))?\s*\)$/i);
+      const srgb = color.match(/^color\(srgb\s+([^\s/]+)\s+([^\s/]+)\s+([^\s/]+)(?:\s*\/\s*([^\s/]+))?\s*\)$/i);
+      const m = rgb ?? srgb;
       if (!m) return null;
+      const scale = rgb ? 1 : 255;
+      const r = Number(m[1]) * scale, g = Number(m[2]) * scale, b = Number(m[3]) * scale;
       const rawAlpha = m[4];
       const alpha = rawAlpha === undefined ? 1 : rawAlpha.endsWith('%') ? Number.parseFloat(rawAlpha) / 100 : Number(rawAlpha);
-      if (!Number.isFinite(alpha)) return null;
-      return [Number(m[1]), Number(m[2]), Number(m[3]), Math.max(0, Math.min(1, alpha))];
+      // Only in-gamut solid sRGB is comparable by the existing luminance calculation.
+      if (![r, g, b].every(value => Number.isFinite(value) && value >= 0 && value <= 255) || !Number.isFinite(alpha)) return null;
+      return [r, g, b, Math.max(0, Math.min(1, alpha))];
     };
 
     const blendOver = (fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] => {
@@ -118,7 +123,8 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
         const st = window.getComputedStyle(cur);
         if (st.backgroundImage && st.backgroundImage !== 'none') return null;
         const bg = parseRgba(st.backgroundColor);
-        if (bg && bg[3] > 0) {
+        if (!bg) return null;
+        if (bg[3] > 0) {
           if (bg[3] >= 0.999) { base = [bg[0], bg[1], bg[2]]; break; }
           layers.push(bg);
         }
@@ -164,27 +170,41 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       };
     };
 
-    const hasOwnedVisibleText = (container: Element): boolean => {
-      if (isMeaningfulText(directTextOf(container))) return true;
-      const stack: Element[] = [];
-      for (const child of Array.from(container.childNodes)) {
-        if (child.nodeType === Node.ELEMENT_NODE) stack.push(child as Element);
-      }
+    const clippedTextAxes = (container: Element, flags: ReturnType<typeof clipFlags>) => {
+      const bounds = container.getBoundingClientRect();
+      const scaleX = container instanceof HTMLElement && container.offsetWidth > 0 ? bounds.width / container.offsetWidth : 1;
+      const scaleY = container instanceof HTMLElement && container.offsetHeight > 0 ? bounds.height / container.offsetHeight : 1;
+      const left = bounds.left + container.clientLeft * scaleX;
+      const top = bounds.top + container.clientTop * scaleY;
+      const right = left + container.clientWidth * scaleX;
+      const bottom = top + container.clientHeight * scaleY;
+      const clipped = { x: false, y: false };
+      const stack: Element[] = [container];
+      const range = document.createRange();
       while (stack.length > 0) {
         const cur = stack.pop()!;
         if (skipTags.has(cur.tagName)) continue;
         const st = window.getComputedStyle(cur);
         if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
-        const r = cur.getBoundingClientRect();
-        if (r.width < 1 || r.height < 1) continue;
-        const flags = clipFlags(cur, st);
-        if (flags.xClipped || flags.yClipped || flags.isLineClamped) continue;
-        if (isMeaningfulText(directTextOf(cur))) return true;
+        if (cur !== container) {
+          // Nested clipping belongs to its own box; display:contents has no box of its own.
+          const nested = clipFlags(cur, st);
+          if (nested.xClipped || nested.yClipped || nested.isLineClamped) continue;
+        }
         for (const child of Array.from(cur.childNodes)) {
           if (child.nodeType === Node.ELEMENT_NODE) stack.push(child as Element);
+          else if (child.nodeType === Node.TEXT_NODE && isMeaningfulText((child.textContent ?? '').trim())) {
+            range.selectNodeContents(child);
+            for (const rect of Array.from(range.getClientRects())) {
+              if (rect.width < 1 || rect.height < 1) continue;
+              clipped.x ||= flags.xClipped && (rect.right > right + 3 || rect.left < left - 3);
+              clipped.y ||= flags.yClipped && (rect.bottom > bottom + 3 || rect.top < top - 3);
+            }
+          }
         }
+        if ((!flags.xClipped || clipped.x) && (!flags.yClipped || clipped.y)) break;
       }
-      return false;
+      return clipped;
     };
 
     const push = (issue: DesignIssue) => {
@@ -242,14 +262,15 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
 
       const flags = clipFlags(el, style);
-      if ((flags.xClipped || flags.yClipped) && hasOwnedVisibleText(el)) {
-        if (flags.xClipped) {
+      if (flags.xClipped || flags.yClipped) {
+        const clipped = clippedTextAxes(el, flags);
+        if (clipped.x) {
           push({
             kind: 'text_clipped', severity: 'warning', ...meta,
             message: `Text clipped horizontally (scrollWidth=${el.scrollWidth}px > clientWidth=${el.clientWidth}px).`,
             styles: { overflow: style.overflow, whiteSpace: style.whiteSpace, width: style.width, fontSize: style.fontSize },
           });
-        } else if (flags.yClipped) {
+        } else if (clipped.y) {
           push({
             kind: 'text_clipped', severity: 'warning', ...meta,
             message: `Text clipped vertically (scrollHeight=${el.scrollHeight}px > clientHeight=${el.clientHeight}px).`,
