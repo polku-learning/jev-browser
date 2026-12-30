@@ -180,3 +180,95 @@ test('design_audit includes standard ARIA switch/radio controls in touch-target 
   assert.equal(overlaps.length, 1, 'overlapping role=switch and role=radio must trigger element_overlap');
   assert.equal(result.passed, false);
 });
+
+test('design_audit catches nested clipped text and meaningful single-character labels without false positives (#290)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => {
+    await context.close();
+    await browser.close();
+  });
+
+  await page.setContent(`
+    <style>
+      body { margin: 0; background: #ffffff; color: #111111; font: 16px/20px sans-serif; }
+      #nested-clipped { width: 140px; height: 20px; overflow: hidden; }
+      #nested-clipped span { display: block; overflow: visible; }
+      #nested-ok { width: 140px; height: 60px; overflow: hidden; }
+      #nested-ok span { display: block; overflow: visible; }
+      #clamped { width: 140px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; }
+      #single-ja { font-size: 8px; color: #aaaaaa; }
+      #pair-ja { font-size: 8px; color: #aaaaaa; }
+      #decorative-dot { font-size: 8px; color: #aaaaaa; }
+    </style>
+    <main>
+      <div id="nested-clipped"><span id="nested-clipped-child">This nested child text wraps to a second line that is clipped by its parent.</span></div>
+      <div id="nested-ok"><span id="nested-ok-child">This nested child fits comfortably.</span></div>
+      <div id="clamped"><span>Line clamped intentionally to one line with ellipsis behavior.</span></div>
+      <span id="single-ja">次</span>
+      <span id="pair-ja">次へ</span>
+      <span id="decorative-dot">•</span>
+    </main>
+  `);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  const result = await runDesignAudit(page);
+  const clipped = result.runs[0].issues.filter(i => i.kind === 'text_clipped').map(i => i.selector);
+  const tiny = new Set(result.runs[0].issues.filter(i => i.kind === 'tiny_font').map(i => i.selector));
+  const lowContrast = new Set(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector));
+
+  assert.deepEqual(clipped.filter(s => s === '#nested-clipped' || s === '#nested-clipped-child'), ['#nested-clipped']);
+  assert.ok(!clipped.includes('#nested-ok'));
+  assert.ok(!clipped.includes('#clamped'));
+  assert.ok(tiny.has('#single-ja'), 'single CJK character label must be checked for tiny_font');
+  assert.ok(lowContrast.has('#single-ja'), 'single CJK character label must be checked for low_contrast');
+  assert.ok(tiny.has('#pair-ja'));
+  assert.ok(lowContrast.has('#pair-ja'));
+  assert.ok(!tiny.has('#decorative-dot'), 'single decorative symbol should not trigger tiny_font');
+  assert.ok(!lowContrast.has('#decorative-dot'), 'single decorative symbol should not trigger low_contrast');
+});
+
+test('design_audit alpha-composites foreground and ancestor background colors before WCAG contrast (#289)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => {
+    await context.close();
+    await browser.close();
+  });
+
+  await page.setContent(`
+    <style>
+      body { margin: 0; background: #ffffff; font: 16px/20px sans-serif; }
+      #opaque-ok { color: rgb(0, 0, 0); background: rgb(255, 255, 255); }
+      #fg-40 { color: rgba(0, 0, 0, 0.4); background: rgb(255, 255, 255); }
+      #fg-51 { color: rgba(0, 0, 0, 0.51); background: rgb(255, 255, 255); }
+      .dark-parent { background: rgb(0, 0, 0); }
+      #black-on-tint { color: rgb(0, 0, 0); background: rgba(255, 255, 255, 0.2); }
+      #white-on-tint { color: rgb(255, 255, 255); background: rgba(255, 255, 255, 0.2); }
+      #gradient-bg { color: rgb(255, 255, 255); background: linear-gradient(90deg, #000, #222); }
+    </style>
+    <main>
+      <p id="opaque-ok">Opaque black on white</p>
+      <p id="fg-40">Forty percent black on white</p>
+      <p id="fg-51">Fifty-one percent black on white</p>
+      <div class="dark-parent">
+        <p id="black-on-tint">Black over 20% white on black</p>
+        <p id="white-on-tint">White over 20% white on black</p>
+      </div>
+      <p id="gradient-bg">White on gradient</p>
+    </main>
+  `);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  const result = await runDesignAudit(page);
+  const lowContrast = new Set(result.runs[0].issues.filter(i => i.kind === 'low_contrast').map(i => i.selector));
+
+  assert.ok(!lowContrast.has('#opaque-ok'), 'opaque black on white must pass');
+  assert.ok(lowContrast.has('#fg-40'), 'rgba(0,0,0,0.4) on white (~2.85:1) must fail');
+  assert.ok(lowContrast.has('#fg-51'), 'rgba(0,0,0,0.51) on white (~4.12:1) must fail');
+  assert.ok(lowContrast.has('#black-on-tint'), 'black on rgba(255,255,255,0.2) over black (~1.66:1) must fail');
+  assert.ok(!lowContrast.has('#white-on-tint'), 'white on rgba(255,255,255,0.2) over black (~12.63:1) must pass');
+  assert.ok(!lowContrast.has('#gradient-bg'), 'unresolvable gradient background must not falsely fail');
+});

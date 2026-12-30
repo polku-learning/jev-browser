@@ -30,6 +30,8 @@ type NetworkHealth = { http4xxCount: number; http5xxCount: number; failedRequest
   | { http4xxCount?: never; http5xxCount?: never; failedRequests?: never };
 type ConsoleHealth = { consoleErrorCount: number; consoleErrors: string[] }
   | { consoleErrorCount?: never; consoleErrors?: never };
+type LongTaskTiming = { longTaskCount: number; longTaskTotalMs: number }
+  | { longTaskCount?: never; longTaskTotalMs?: never };
 
 export interface PerfAuditResult {
   url: string;
@@ -44,10 +46,8 @@ export interface PerfAuditResult {
     fcpMs?: number;
     lcpMs?: number;
     lcpElement?: string;
-    cls: number;
-    longTaskCount: number;
-    longTaskTotalMs: number;
-  };
+    cls?: number;
+  } & LongTaskTiming;
   animation: {
     fps: number;
     p95FrameMs: number;
@@ -68,7 +68,6 @@ export interface PerfAuditResult {
   };
   serverTiming: ServerTimingMetric[];
   serverTimingSummary: Record<string, { count: number; totalMs: number; maxMs: number }>;
-  /** Each group is omitted if its source was not observed, rather than reported as zero. */
   health: NetworkHealth & ConsoleHealth;
   passed: boolean;
   violations: string[];
@@ -77,16 +76,12 @@ export interface PerfAuditResult {
     ttfbDeltaMs?: number;
     loadDeltaMs?: number;
     lcpDeltaMs?: number;
-    clsDelta: number;
+    clsDelta?: number;
     fpsDelta: number;
     transferDeltaKB: number;
   };
 }
 
-/**
- * Measures Core Web Vitals, rAF FPS/jank, asset transfer breakdown, JS Heap,
- * optional CDP mobile CPU throttling, and relative delta against the previous baseline.
- */
 export async function runPerfAudit(
   page: Page,
   options: PerfAuditOptions = {},
@@ -115,7 +110,6 @@ export async function runPerfAudit(
 
   try {
     const measured = await page.evaluate(async (fpsMs) => {
-      // Sample rAF FPS & dropped frames (> 33.4ms = missed 30fps+ frame, > 20ms = jank at 60fps)
       const deltas: number[] = [];
       let last = performance.now();
       const end = last + fpsMs;
@@ -137,21 +131,29 @@ export async function runPerfAudit(
       const paints = performance.getEntriesByType('paint');
       const fcp = paints.find(p => p.name === 'first-contentful-paint');
 
-      // Collect browser timings and buffered vitals at the end of the sample,
-      // including entries that arrived while rAF was being measured.
       let lcpMs: number | undefined;
       let lcpElement: string | undefined;
       const layoutShifts: Array<{ startTime: number; value: number }> = [];
       let longTaskCount = 0;
       let longTaskTotalMs = 0;
-      const collectBuffered = (type: string, cb: (entry: PerformanceEntry) => void) => {
+      const collectBuffered = (type: string, cb: (entry: PerformanceEntry) => void): boolean => {
+        if (typeof PerformanceObserver !== 'function') return false;
+        const supportedTypes = Array.isArray(PerformanceObserver.supportedEntryTypes)
+          ? PerformanceObserver.supportedEntryTypes
+          : undefined;
+        if (supportedTypes && !supportedTypes.includes(type)) return false;
+        let obs: PerformanceObserver | undefined;
         try {
-          const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) cb(e); });
+          obs = new PerformanceObserver(list => { for (const e of list.getEntries()) cb(e); });
           obs.observe({ type, buffered: true });
           const taken = obs.takeRecords();
           for (const e of taken) cb(e);
-          obs.disconnect();
-        } catch { /* entry type unsupported */ }
+          return true;
+        } catch {
+          return false;
+        } finally {
+          obs?.disconnect();
+        }
       };
       collectBuffered('largest-contentful-paint', (e) => {
         const entry = e as PerformanceEntry & { element?: Element };
@@ -160,18 +162,17 @@ export async function runPerfAudit(
           ? (entry.element.id ? `#${entry.element.id}` : entry.element.tagName.toLowerCase())
           : undefined;
       });
-      collectBuffered('layout-shift', (e) => {
+      const clsObserved = collectBuffered('layout-shift', (e) => {
         const entry = e as PerformanceEntry & { value?: number; hadRecentInput?: boolean };
         if (!entry.hadRecentInput && typeof entry.value === 'number' && entry.value > 0) {
           layoutShifts.push({ startTime: entry.startTime, value: entry.value });
         }
       });
-      collectBuffered('longtask', (e) => {
+      const longTaskObserved = collectBuffered('longtask', (e) => {
         longTaskCount++;
         longTaskTotalMs += e.duration;
       });
 
-      // Core Web Vitals CLS: max session window (gap < 1000ms, total window span < 5000ms)
       layoutShifts.sort((a, b) => a.startTime - b.startTime);
       let cls = 0;
       let sessionValue = 0;
@@ -188,7 +189,6 @@ export async function runPerfAudit(
         if (sessionValue > cls) cls = sessionValue;
       }
 
-      // Resource breakdown (preserve 0 transferSize for cached same-origin assets; separate opaque cross-origin entries)
       const resEntries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
       const byType: Record<string, { count: number; bytes: number; encodedBytes: number }> = {};
       let totalTransferBytes = 0;
@@ -203,7 +203,7 @@ export async function runPerfAudit(
         let isCrossOrigin = false;
         try {
           isCrossOrigin = new URL(r.name, location.href).origin !== location.origin;
-        } catch { /* ignore invalid URLs */ }
+        } catch {}
         if (bytes === 0 && encodedBytes > 0) {
           cachedCount++;
         } else if (bytes === 0 && encodedBytes === 0 && decodedBytes === 0 && isCrossOrigin) {
@@ -226,7 +226,6 @@ export async function runPerfAudit(
       }
       largestRaw.sort((a, b) => b.bytes - a.bytes || b.encodedBytes - a.encodedBytes);
 
-      // Collect Server-Timing from document navigation & resource responses
       const serverTiming: ServerTimingMetric[] = [];
       const pushST = (entries: readonly PerformanceServerTiming[] | undefined, source: 'document' | 'resource', url?: string) => {
         if (!entries) return;
@@ -253,19 +252,20 @@ export async function runPerfAudit(
       }
 
       const mem = (performance as unknown as { memory?: { usedJSHeapSize: number; totalJSHeapSize: number } }).memory;
+      const longTaskTiming: LongTaskTiming = longTaskObserved
+        ? { longTaskCount, longTaskTotalMs: Math.round(longTaskTotalMs) }
+        : {};
       return {
         title: document.title,
         timing: {
-          // An absent navigation entry or an event not yet recorded is not a zero-duration measurement.
           ...(nav && nav.responseStart > 0 ? { ttfbMs: Math.round(Math.max(0, nav.responseStart - nav.requestStart)) } : {}),
           ...(nav && nav.domContentLoadedEventEnd > 0 ? { domContentLoadedMs: Math.round(Math.max(0, nav.domContentLoadedEventEnd - nav.startTime)) } : {}),
           ...(nav && nav.loadEventEnd > 0 ? { loadMs: Math.round(Math.max(0, nav.loadEventEnd - nav.startTime)) } : {}),
           ...(fcp ? { fcpMs: Math.round(fcp.startTime) } : {}),
           ...(lcpMs !== undefined ? { lcpMs } : {}),
           ...(lcpElement ? { lcpElement } : {}),
-          cls: Math.round(cls * 10000) / 10000,
-          longTaskCount,
-          longTaskTotalMs: Math.round(longTaskTotalMs),
+          ...(clsObserved ? { cls: Math.round(cls * 10000) / 10000 } : {}),
+          ...longTaskTiming,
         },
         animation: {
           fps: mean > 0 ? Math.round((1000 / mean) * 10) / 10 : 0,
@@ -292,7 +292,6 @@ export async function runPerfAudit(
       };
     }, sampleFpsMs);
 
-    // The SDK supplies the live telemetry reader so it observes errors through the end of this sample.
     const telemetry = typeof runtimeHealth === 'function' ? await runtimeHealth() : runtimeHealth;
     const failed = telemetry?.failedRequests;
     const errors = telemetry?.consoleErrors;
@@ -321,8 +320,6 @@ export async function runPerfAudit(
         }
       }
     }
-    // SDK/collector audits retain the default 5xx gate; standalone measurements without a
-    // network source require it only when explicitly requested.
     if (budgets?.failOn5xx ?? (typeof runtimeHealth === 'function' || failed !== undefined)) {
       if (network.http5xxCount === undefined) violations.push('HTTP 5xx not observed; cannot verify health budget');
       else if (network.http5xxCount > 0) violations.push(`Detected ${network.http5xxCount} HTTP 5xx response(s)`);
@@ -348,20 +345,21 @@ export async function runPerfAudit(
       const ttfbDeltaMs = delta(result.timing.ttfbMs, previous.timing.ttfbMs);
       const loadDeltaMs = delta(result.timing.loadMs, previous.timing.loadMs);
       const lcpDeltaMs = delta(result.timing.lcpMs, previous.timing.lcpMs);
-      const clsDelta = Math.round((result.timing.cls - previous.timing.cls) * 10000) / 10000;
+      const rawClsDelta = delta(result.timing.cls, previous.timing.cls);
+      const clsDelta = rawClsDelta !== undefined ? Math.round(rawClsDelta * 10000) / 10000 : undefined;
       const fpsDelta = Math.round((result.animation.fps - previous.animation.fps) * 10) / 10;
       const transferDeltaKB = Math.round(((result.resources.totalTransferBytes - previous.resources.totalTransferBytes) / 1024) * 10) / 10;
 
       const timingDeltas = [ttfbDeltaMs, loadDeltaMs, lcpDeltaMs];
-      const better = timingDeltas.some(d => d !== undefined && d < -50) || fpsDelta > 5 || transferDeltaKB < -20 || clsDelta < -0.02;
-      const worse = timingDeltas.some(d => d !== undefined && d > 50) || fpsDelta < -5 || transferDeltaKB > 20 || clsDelta > 0.02;
+      const better = timingDeltas.some(d => d !== undefined && d < -50) || fpsDelta > 5 || transferDeltaKB < -20 || (clsDelta !== undefined && clsDelta < -0.02);
+      const worse = timingDeltas.some(d => d !== undefined && d > 50) || fpsDelta < -5 || transferDeltaKB > 20 || (clsDelta !== undefined && clsDelta > 0.02);
       const verdict = better && worse ? 'mixed' : better ? 'improved' : worse ? 'regressed' : 'unchanged';
       result.diff = {
         verdict,
         ...(ttfbDeltaMs !== undefined ? { ttfbDeltaMs } : {}),
         ...(loadDeltaMs !== undefined ? { loadDeltaMs } : {}),
         ...(lcpDeltaMs !== undefined ? { lcpDeltaMs } : {}),
-        clsDelta,
+        ...(clsDelta !== undefined ? { clsDelta } : {}),
         fpsDelta,
         transferDeltaKB,
       };

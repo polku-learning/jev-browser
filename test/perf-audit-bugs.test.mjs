@@ -277,3 +277,33 @@ test('perf_audit rejects a larger real contentful paint that arrives during samp
   assert.equal(audit.passed, false);
   assert.ok(audit.violations.some(v => v.startsWith('LCP ') && v.includes('exceeded budget')));
 });
+
+test('perfAudit aligns CLS and Long Tasks presence with browser supportedEntryTypes (#301)', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const page = await context.newPage();
+  t.after(async () => {
+    await context.close();
+    await browser.close();
+  });
+
+  await page.setContent('<main><h1>Stable page</h1><p>No layout shifts.</p></main>');
+  const supported = await page.evaluate(() => ({
+    cls: PerformanceObserver.supportedEntryTypes.includes('layout-shift'),
+    longtask: PerformanceObserver.supportedEntryTypes.includes('longtask'),
+  }));
+  const audit = await runPerfAudit(page, { sampleFpsMs: 100 });
+  if (supported.cls) {
+    assert.equal(typeof audit.timing.cls, 'number');
+    assert.ok(audit.timing.cls >= 0);
+  } else {
+    assert.equal(audit.timing.cls, undefined);
+  }
+  if (supported.longtask) {
+    assert.equal(typeof audit.timing.longTaskCount, 'number');
+    assert.equal(typeof audit.timing.longTaskTotalMs, 'number');
+  } else {
+    assert.equal(audit.timing.longTaskCount, undefined);
+    assert.equal(audit.timing.longTaskTotalMs, undefined);
+  }
+});

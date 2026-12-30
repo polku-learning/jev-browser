@@ -103,3 +103,47 @@ for (const Store of [SqliteDecisionCache, SqliteTrajectoryStore]) {
     await store.close();
   });
 }
+
+test('WAL mode transition recovers from immediate SQLITE_BUSY contention and fails finitely on sustained exclusive lock (#300)', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'jev-sqlite-wal-contention-'));
+  const dbPath = join(dir, 'contended.sqlite');
+  const cache = new SqliteDecisionCache(dbPath);
+  const blocker = new DatabaseSync(dbPath);
+  t.after(async () => {
+    try { blocker.close(); } catch {}
+    await cache.close().catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  blocker.exec('PRAGMA busy_timeout = 5000;');
+  blocker.exec('BEGIN; CREATE TABLE seed(x INTEGER); INSERT INTO seed VALUES (1);');
+  const releaseTimer = setTimeout(() => {
+    blocker.exec('COMMIT;');
+  }, 150);
+  t.after(() => clearTimeout(releaseTimer));
+
+  await cache.set('after-contention', { answers: { a: { choice: 'ok', confidence: 1 } }, model: 'm' });
+  assert.equal((await cache.get('after-contention'))?.answers?.a?.choice, 'ok');
+
+  const lockedPath = join(dir, 'exclusive-locked.sqlite');
+  const lockedCache = new SqliteDecisionCache(lockedPath);
+  const holder = new DatabaseSync(lockedPath);
+  t.after(async () => {
+    try { holder.close(); } catch {}
+    await lockedCache.close().catch(() => undefined);
+  });
+  holder.exec('BEGIN EXCLUSIVE; CREATE TABLE hold(x INTEGER);');
+  const started = Date.now();
+  await assert.rejects(
+    () => lockedCache.set('blocked', { answers: { a: { choice: 'no', confidence: 1 } }, model: 'm' }),
+    err => err?.code === 'ERR_SQLITE_ERROR' && (err.errcode & 0xff) === 5,
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 4000 && elapsed < 10000, `expected bounded busy timeout wait, got ${elapsed}ms`);
+
+  holder.exec('ROLLBACK;');
+  holder.close();
+  await lockedCache.set('after-unlock', { answers: { a: { choice: 'recovered', confidence: 1 } }, model: 'm' });
+  assert.equal((await lockedCache.get('after-unlock'))?.answers?.a?.choice, 'recovered');
+});

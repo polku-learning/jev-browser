@@ -1,6 +1,7 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 import type { Browser, BrowserContext, BrowserContextOptions, Page } from 'playwright-core';
 import { JevBrowser } from '../browser.js';
+import { bindFixedPage, unbindFixedPage } from '../browser/hosts.js';
 import { hasNetworkOrGpuPolicy, installContextNetworkPolicies } from '../browser/launch-and-policy.js';
 import { BrowserError } from '../errors.js';
 import type { BlockedPolicyEvent } from '../safety-policy.js';
@@ -53,13 +54,6 @@ interface ActorSessionRecord extends ActorSession {
   };
 }
 
-/**
- * Per-actor JevBrowser session pool for deterministic single-page and multi-actor replay.
- *
- * Maps logical actor IDs strictly by string key (never by positional index into `context.pages()`),
- * binds each actor to its own `Page` and `JevBrowser` to avoid `pageLeases` `BUSY` collisions,
- * deduplicates context-wide network policies in shared-context mode, and closes only pool-owned resources.
- */
 export class ActorSessionPool {
   readonly mode: ActorSessionPoolMode;
   readonly defaultActorId: string;
@@ -163,10 +157,6 @@ export class ActorSessionPool {
     return this.sessions.get(actorId);
   }
 
-  /**
-   * Register a caller-owned Page or JevBrowser under a logical actor ID.
-   * Rejects duplicate actor IDs and duplicate Page references with BrowserError('CONFIG').
-   */
   register(actorId: string, target: Page | JevBrowser, options?: ActorBrowserOptions): ActorSession {
     if (this.closed) {
       throw new BrowserError('CLOSED', 'This actor session pool is closed.');
@@ -184,9 +174,6 @@ export class ActorSessionPool {
     return this.registerInternal(actorId, target, mergedOptions);
   }
 
-  /**
-   * Resolve an existing actor session by logical actor ID, or dynamically allocate one in pool-managed modes.
-   */
   async acquire(actorId: string = this.defaultActorId): Promise<ActorSession> {
     if (this.closed) {
       throw new BrowserError('CLOSED', 'This actor session pool is closed.');
@@ -238,7 +225,6 @@ export class ActorSessionPool {
     }
   }
 
-  /** Resolve the logical actor ID for a plain-JSON trace step, defaulting to `defaultActorId`. */
   resolveStepActor(step: Pick<ReplayTraceStep, 'actor' | 'param'>): string {
     if (typeof step.actor === 'string' && step.actor.trim().length > 0) {
       return step.actor;
@@ -246,15 +232,11 @@ export class ActorSessionPool {
     return extractActorFromParam(step.param) ?? this.defaultActorId;
   }
 
-  /** Acquire the actor session for `actorId` and execute `fn` against it. */
   async runAs<T>(actorId: string | undefined, fn: (session: ActorSession) => Promise<T> | T): Promise<T> {
     const session = await this.acquire(actorId);
     return fn(session);
   }
 
-  /**
-   * Replay a plain-JSON trace sequentially by routing each step to its logical actor's dedicated session.
-   */
   async replayTrace<TState, TStep extends ReplayTraceStep, TResult = void>(
     trace: ReplayTrace<TState, TStep>,
     executeStep: (context: ReplayStepContext<TState, TStep>) => Promise<TResult> | TResult,
@@ -270,10 +252,6 @@ export class ActorSessionPool {
     return outcomes;
   }
 
-  /**
-   * Close only JevBrowser, Page, and BrowserContext instances owned by this pool.
-   * Caller-borrowed Pages and JevBrowser instances are left open.
-   */
   async close(): Promise<void> {
     return (this.closePromise ??= (async () => {
       this.closed = true;
@@ -283,6 +261,7 @@ export class ActorSessionPool {
       this.pageToActor.clear();
       this.pendingActors.clear();
 
+      for (const record of records) unbindFixedPage(record.browser, this);
       await Promise.allSettled(
         records.map(async record => {
           if (record.owned.browser) await record.browser.close().catch(() => undefined);
@@ -357,6 +336,7 @@ export class ActorSessionPool {
       }
     } catch (error) {
       for (const record of this.sessions.values()) {
+        unbindFixedPage(record.browser, this);
         if (record.owned.browser) void record.browser.close().catch(() => undefined);
       }
       this.sessions.clear();
@@ -401,6 +381,7 @@ export class ActorSessionPool {
     }
     const ownsBrowser = !isJevBrowser(target);
     const browser = isJevBrowser(target) ? target : new JevBrowser({ ...browserOptions, page });
+    bindFixedPage(browser, page, id, this);
     const record: ActorSessionRecord = {
       actorId: id,
       browser,
@@ -426,6 +407,7 @@ export class ActorSessionPool {
           throw new BrowserError('CLOSED', 'This actor session pool is closed.');
         }
         browser = new JevBrowser({ ...this.mergeBrowserOptions(actorId), page });
+        bindFixedPage(browser, page, actorId, this);
         const record: ActorSessionRecord = {
           actorId,
           browser,
@@ -443,6 +425,7 @@ export class ActorSessionPool {
         this.pageToActor.set(page, actorId);
         return record;
       } catch (error) {
+        if (browser) unbindFixedPage(browser, this);
         await browser?.close().catch(() => undefined);
         await page.close().catch(() => undefined);
         throw error;
@@ -466,6 +449,7 @@ export class ActorSessionPool {
         }
         const page = await context.newPage();
         browser = new JevBrowser({ ...this.mergeBrowserOptions(actorId), page });
+        bindFixedPage(browser, page, actorId, this);
         const record: ActorSessionRecord = {
           actorId,
           browser,
@@ -483,6 +467,7 @@ export class ActorSessionPool {
         this.pageToActor.set(page, actorId);
         return record;
       } catch (error) {
+        if (browser) unbindFixedPage(browser, this);
         await browser?.close().catch(() => undefined);
         await context.close().catch(() => undefined);
         throw error;
