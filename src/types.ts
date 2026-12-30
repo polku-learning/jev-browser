@@ -22,6 +22,7 @@ export interface ElementInfo {
   formId?: string;
   formName?: string;
   popup?: string;
+  list?: string;
   controls?: string[];
   expanded?: boolean;
   listboxId?: string;

@@ -347,3 +347,15 @@ test('#265: SDK browser.native take_screenshot honors annotate and ifChanged opt
   await core.close();
 });
 
+
+test('#268: native datalist text input exposes list and is filled as free text, not a custom combobox', async () => {
+  const dom = createDomSandbox();
+  const input = dom.el('input', { name: 'city', list: 'cities', required: '', 'aria-label': 'City', type: 'text' });
+  const { JevDOM } = await dom.load([dom.el('form', {}, [input, dom.el('datalist', { id: 'cities' }, [dom.el('option', { value: 'Tokyo' }), dom.el('option', { value: 'Osaka' })])])]);
+  const info = JevDOM.describe(input).info;
+  assert.equal(info.list, 'cities');
+  assert.equal(info.fieldName, 'city');
+  const action = inputAction({ path: 'city', label: 'City', value: 'Kanazawa', applied: false }, { ...info, id: 'r1_e0_0', frame: 0, role: 'combobox', tag: 'input', fillable: true });
+  assert.equal(action?.action.kind, 'fill');
+  assert.equal(action?.value, 'Kanazawa');
+});
