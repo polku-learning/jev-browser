@@ -318,7 +318,7 @@ export async function runPerfAuditOp(
 async function collectDomDiagnostics(page: Page, capture?: Captured, scoped = false) {
   const capturedFrames = capture && new Map([...capture.frames.values()].filter(frame => !scoped || frame.roots?.length).map(frame => [frame.frame, frame]));
   const pageFrames = capturedFrames ? [...capturedFrames.keys()] : page.frames();
-  if (capture && (capture.page !== page || capture.rawURL !== page.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
+  if (capture && (capture.page !== page || capture.rawURL !== page.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed observation changed. Observe again.', { retryable: true });
   const mainFrame = page.mainFrame();
   let readyState = 'complete';
   let forms = 0;
@@ -335,7 +335,7 @@ async function collectDomDiagnostics(page: Page, capture?: Captured, scoped = fa
 
   for (const frame of pageFrames) {
     const observedFrame = capturedFrames?.get(frame);
-    if (observedFrame && (frame.isDetached() || observedFrame.rawURL !== frame.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope frame changed. Observe again.', { retryable: true });
+    if (observedFrame && (frame.isDetached() || observedFrame.rawURL !== frame.url())) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed observation frame changed. Observe again.', { retryable: true });
     const stats = observedFrame
       ? await withDomRuntime(frame, dom => {
           // The DOM runtime owns document identity, even for navigation to the very same URL.
@@ -347,7 +347,7 @@ async function collectDomDiagnostics(page: Page, capture?: Captured, scoped = fa
             { roots: observedFrame.roots, excludedRoots: observedFrame.excludedRoots });
         })
       : (await runJevDomInFrame(page, frame, runtime => runtime.diagnoseFrame()))?.value;
-    if (stats === null) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope roots changed. Observe again.', { retryable: true });
+    if (stats === null) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed observation roots changed. Observe again.', { retryable: true });
     if (!stats) continue;
     if (frame === mainFrame) {
       readyState = stats.readyState;
@@ -403,10 +403,10 @@ export async function buildDiagnoseResult(
   const scoped = options.scope !== undefined;
   const filtered = scoped || Boolean(options.exclude?.length);
   const { domInfo, scopedInfo } = await host.exclusive(options, async () => {
-    const capture = filtered ? host.snapshotCapture() : undefined;
-    if (filtered && capture?.data.id !== snap.id) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed scope observation changed. Observe again.', { retryable: true });
-    const domInfo = await collectDomDiagnostics(host.page());
-    const scopedInfo = capture ? await collectDomDiagnostics(host.page(), capture, scoped) : domInfo;
+    const capture = host.snapshotCapture();
+    if (!capture || capture.data.id !== snap.id) throw new BrowserError('STALE_SNAPSHOT', 'The diagnosed observation changed. Observe again.', { retryable: true });
+    const domInfo = await collectDomDiagnostics(host.page(), filtered ? undefined : capture);
+    const scopedInfo = filtered ? await collectDomDiagnostics(host.page(), capture, scoped) : domInfo;
     return { domInfo, scopedInfo };
   }, 'diagnose');
   const consoleRes = await host.native({ command: 'console_messages', level: 'warning' }, options);

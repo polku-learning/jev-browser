@@ -146,3 +146,37 @@ test('diagnose rejects a replaced observation document even when the URL and sel
   };
   await assert.rejects(core.diagnose({ scope: '#editor' }), { code: 'STALE_SNAPSHOT', retryable: true });
 });
+
+test('unfiltered diagnose cannot mix snapshot counts from an old document with new structure at the same URL', async t => {
+  let nextDocument = false;
+  const server = await httpServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(nextDocument
+      ? '<!doctype html><main><h2>New</h2><form><button>One</button></form><form><button>Two</button></form></main>'
+      : '<!doctype html><main><h2>Old</h2><form><button>Old</button></form></main>');
+  });
+  t.after(() => server.close());
+  const { page, core } = await setupBrowser(t);
+  await core.goto(server.url);
+  const ordinary = await core.diagnose();
+  assert.equal(ordinary.counts.elements, 1);
+  assert.equal(ordinary.counts.forms, 1);
+  assert.deepEqual(ordinary.headings, ['Old']);
+  assert.equal(ordinary.pageWide, undefined);
+
+  const snapshot = core.snapshot.bind(core);
+  core.snapshot = async options => {
+    const snap = await snapshot(options);
+    nextDocument = true;
+    await page.reload();
+    return snap;
+  };
+  await assert.rejects(core.diagnose(), { code: 'STALE_SNAPSHOT', retryable: true });
+
+  core.snapshot = snapshot;
+  const current = await core.diagnose();
+  assert.equal(current.counts.elements, 2);
+  assert.equal(current.counts.forms, 2);
+  assert.deepEqual(current.headings, ['New']);
+  assert.equal(current.pageWide, undefined);
+});
