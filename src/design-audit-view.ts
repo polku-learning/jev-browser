@@ -94,6 +94,8 @@ export function evaluateDesignAudit({ scheme, limit }: { scheme: string; limit: 
     let cur: Element | null = el;
     while (cur) {
       const st = window.getComputedStyle(cur);
+      // A painted blend group depends on its backdrop even when both local colors are opaque.
+      if (st.display !== 'contents' && st.mixBlendMode !== 'normal') return null;
       const opacityRaw = Number(st.opacity);
       const opacity = Number.isFinite(opacityRaw) ? Math.max(0, Math.min(1, opacityRaw)) : 1;
       const opaque = bgBuf[3] >= 1 && fgBuf[3] >= 1;
