@@ -32,6 +32,13 @@ export function actionCandidates(snapshot: Snapshot, values: Record<string, stri
   if (snapshot.scroll.y > 0) add({ kind: 'scroll', direction: 'up' });
   return result;
 }
+/** Project the frame of an explicitly owned model observation; never inspect arbitrary caller JSON. */
+export function modelFrame<T extends { frame: number }>(observation: T): Omit<T, 'frame'> & Partial<Pick<T, 'frame'>> {
+  if (observation.frame !== 0) return observation;
+  const { frame: _mainFrame, ...rest } = observation;
+  return rest;
+}
+
 /** Do not duplicate large option lists, DOM state, or literal input values in every choice. */
 /** A dialog as the model sees it; the local tab id is not decision context. */
 export const modelDialog = ({ pageId: _pageId, ...dialog }: BrowserDialog) => dialog;
@@ -39,7 +46,7 @@ export function actionDescription(action: GroundedAction) {
   const target = action.target;
   return {
     kind: action.kind,
-    ...(target ? { target: { id: modelElementId(target.id), role: target.role, name: target.name, context: target.context, frame: target.frame, filled: target.filled, checked: target.checked, ...(target.multiple ? { multiple: true } : {}) } } : {}),
+    ...(target ? { target: modelFrame({ id: modelElementId(target.id), role: target.role, name: target.name, context: target.context, frame: target.frame, filled: target.filled, checked: target.checked, ...(target.multiple ? { multiple: true } : {}) }) } : {}),
     ...(action.valueKey !== undefined ? { valueKey: action.valueKey } : {}),
     ...(action.option ? { option: { label: action.option.label } } : {}),
     ...(action.deferred ? { optionChoice:'This long list is resolved separately, after choosing its control. Named inputs are applied automatically; do not select this merely to repeat an already bound input.' } : {}),
@@ -62,14 +69,14 @@ export function inputBindings(instruction: string, supplied?: Record<string, str
 
 
 /** Link URLs are extraction evidence, not action context: the link's name and row context identify it for act/observe/run. */
-export const modelTexts = (texts: Snapshot['texts']) => texts.filter(text => text.attribute !== 'href');
+export const modelTexts = (texts: Snapshot['texts']) => texts.filter(text => text.attribute !== 'href').map(modelFrame);
 
 /** Summarization is explicit; the complete option inventory remains local for exact bindings. */
 export function modelElement(element: ElementInfo) {
   const {options,...info}=element;
-  return {...info,id:modelElementId(element.id),...(options ? options.length>64
+  return modelFrame({...info,id:modelElementId(element.id),...(options ? options.length>64
     ? {options:options.filter(option=>option.selected),optionCount:options.length,optionsOmitted:true}
-    : {options} : {})};
+    : {options} : {})});
 }
 
 /** Read every partition, but execute only a single unambiguous grounded option. */

@@ -502,44 +502,47 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: OpenAIDecisionEngine wire compaction preserves all non-allowlisted false booleans and strips default-false metadata (100 cases)', async () => {
+  test('PBT: OpenAIDecisionEngine preserves all caller boolean and metadata-like fields and logical effect questions (100 cases)', async () => {
     const rng = createRng(0x434f4d46);
-    const defaultFalseKeys = ['disabled', 'readOnly', 'required', 'expanded', 'fillable', 'multiple', 'selected'];
+    const metadataLikeKeys = ['disabled', 'readOnly', 'required', 'expanded', 'fillable', 'multiple', 'selected'];
     const semanticKeys = ['callerCompletion', 'applied', 'checked', 'filled'];
     for (let i = 0; i < 100; i += 1) {
       const customKey = `flag_${randomAlphaNum(rng, 4, 8)}`;
       const element = { id: `e${i}`, checked: rng() < 0.5, filled: rng() < 0.5, [customKey]: false };
-      for (const k of defaultFalseKeys) element[k] = rng() < 0.35;
+      for (const k of metadataLikeKeys) element[k] = rng() < 0.35;
       const callerCompletion = rng() < 0.5;
       const applied = rng() < 0.5;
-      let wireState;
+      let wire;
       const eng = new OpenAIDecisionEngine({
         baseURL: 'http://127.0.0.1:9/v1',
         model: 'pbt-model',
         fetch: async (_url, init) => {
-          wireState = JSON.parse(JSON.parse(init.body).messages[1].content).state;
+          wire = JSON.parse(JSON.parse(init.body).messages[1].content);
           return Response.json({
             model: 'pbt-model',
-            choices: [{ message: { content: '{"answers":{"action":{"choice":"a0","confidence":0.9},"action_effect":{"choice":"advance","confidence":0.9}}}' } }],
+            choices: [{ message: { content: '{"answers":{"action":{"choice":"a0","confidence":0.9},"effect_a0":{"choice":"advance","confidence":0.9},"effect_a1":{"choice":"advance","confidence":0.8}}}' } }],
           });
         },
       });
-      await eng.decide({
+      const request = {
         state: { task: 'pbt', callerCompletion, inputs: [{ path: '/x', applied }], page: { elements: [element] } },
         questions: {
           action: { type: 'choice', instructions: 'pick', criteria: { a0: 'A', a1: 'B' } },
           effect_a0: { type: 'choice', instructions: 'e0', criteria: { advance: 'adv' } },
           effect_a1: { type: 'choice', instructions: 'e1', criteria: { advance: 'adv' } },
         },
-      });
+      };
+      const result = await eng.decide(request);
+      assert.deepEqual(wire, request, `iteration ${i}: caller JSON changed`);
+      assert.equal(result.answers.effect_a1.confidence, 0.8, `iteration ${i}: caller effect answer changed`);
+      const wireState = wire.state;
       assert.equal(wireState.callerCompletion, callerCompletion, `iteration ${i}: callerCompletion altered`);
       assert.equal(wireState.inputs[0].applied, applied, `iteration ${i}: applied altered`);
       const wireEl = wireState.page.elements[0];
       for (const k of semanticKeys.slice(2)) assert.equal(wireEl[k], element[k], `iteration ${i}: ${k} altered`);
       assert.equal(wireEl[customKey], false, `iteration ${i}: custom false boolean ${customKey} stripped`);
-      for (const k of defaultFalseKeys) {
-        if (element[k] === false) assert.equal(Object.hasOwn(wireEl, k), false, `iteration ${i}: default-false ${k} should be stripped`);
-        else assert.equal(wireEl[k], true, `iteration ${i}: true ${k} should be retained`);
+      for (const k of metadataLikeKeys) {
+        assert.equal(wireEl[k], element[k], `iteration ${i}: caller metadata-like ${k} altered`);
       }
     }
   });

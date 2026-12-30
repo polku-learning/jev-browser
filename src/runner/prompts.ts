@@ -1,6 +1,6 @@
-import { actionDescription, modelDialog, modelElement, modelElementId, modelTexts } from '../actions.js';
+import { actionDescription, modelDialog, modelElement, modelElementId, modelFrame, modelTexts } from '../actions.js';
 import { inputMetadata, type InputBinding } from '../bindings.js';
-import type { DecisionJson, DecisionRequest } from '../decision.js';
+import { actionEffectOwner, type DecisionJson, type DecisionRequest } from '../decision.js';
 import type { Captured, RegionIndex } from '../observation.js';
 import type { ActResult, GoalCheckpoint, GroundedAction } from '../types.js';
 
@@ -37,14 +37,15 @@ export function buildRegionDecisionRequest(
   purpose: 'act' | 'readback',
   regions: RegionIndex['data'],
 ): DecisionRequest {
+  const modelRegions = regions.map(modelFrame);
   return {
-    state: encodeState({ task: instruction, purpose, regions }),
+    state: encodeState({ task: instruction, purpose, regions: modelRegions }),
     questions: {
       region: {
         type: 'choice',
         instructions: `Task: ${instruction}\nThe whole-page observation was incomplete. Select the real semantic region relevant to ${purpose === 'readback' ? 'reading the result of the attempted save' : 'the next requested browser work'}. Use __none__ when none applies, or __ambiguous__ when the task cannot distinguish them. This selects additional observation, not permission to act or declare success.`,
         criteria: {
-          ...Object.fromEntries(regions.map(region => [region.id, region])),
+          ...Object.fromEntries(modelRegions.map(region => [region.id, region])),
           __none__: 'No relevant bounded region.',
           __ambiguous__: 'More than one region is indistinguishable for this task.',
         },
@@ -153,6 +154,7 @@ export function buildActionDecisionRequest(params: ActionDecisionPromptInput): D
   }
 
   return {
+    [actionEffectOwner]: true,
     state: encodeState({
       task: instruction,
       phase,

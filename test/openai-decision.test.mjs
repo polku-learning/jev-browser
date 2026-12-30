@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { JevBrowser, OpenAIDecisionEngine, createDecisionEngine } from '../dist/index.js';
+import { CachedDecisionEngine, JevBrowser, OpenAIDecisionEngine, createDecisionEngine } from '../dist/index.js';
 import { decideFrontier, emptyDecisionUsage } from '../dist/frontier.js';
+import { buildActionDecisionRequest } from '../dist/runner/prompts.js';
 import { fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -145,7 +146,23 @@ test('createDecisionEngine routes provider=openai to OpenAIDecisionEngine', () =
   assert.ok(eng instanceof OpenAIDecisionEngine);
 });
 
-test('OpenAIDecisionEngine collapses many effect_* questions into a single action_effect question on the wire', async t => {
+const runnerActions = (count) => buildActionDecisionRequest({
+  instruction: 'Click an observed action.',
+  phase: 'continue',
+  actions: new Map(Array.from({ length: count }, (_, i) => [
+    `a${i}`,
+    { kind: 'click', target: { id: `e0_${i}`, name: `Button ${i}`, frame: 0, role: 'button', context: 'Controls' } },
+  ])),
+  bindings: {},
+  observed: { data: { url: 'https://example.test/', title: 'Controls', texts: [], elements: [] } },
+  inputs: [],
+  steps: [],
+  checkpoints: [],
+  hasUntil: false,
+  callerRejectedDone: false,
+});
+
+test('OpenAIDecisionEngine collapses many runner-owned effect_* questions into a single action_effect question on the wire', async t => {
   let wireQuestionKeys = [];
   let wireHadStateActions = true;
   const baseURL = await startMockOpenAI(t, (_req, body) => {
@@ -162,22 +179,67 @@ test('OpenAIDecisionEngine collapses many effect_* questions into a single actio
   });
 
   const eng = new OpenAIDecisionEngine({ baseURL, model: 'deepseek-chat' });
-  const criteria = { __none__: 'none', __done__: 'done' };
-  const questions = { action: { type: 'choice', instructions: 'pick', criteria } };
-  for (let i = 0; i < 30; i++) {
-    criteria[`a${i}`] = { kind: 'click', target: { id: `e0_${i}`, name: `Button ${i}` } };
-    questions[`effect_a${i}`] = {
-      type: 'choice',
-      instructions: `Classify a${i}`,
-      criteria: { advance: 'adv', commit: 'com', forbidden: 'forb' },
-    };
-  }
-  const res = await eng.decide({ state: { task: 'click 17', actions: criteria }, questions });
+  const res = await eng.decide(runnerActions(30));
   assert.deepEqual(wireQuestionKeys.sort(), ['action', 'action_effect']);
   assert.equal(wireHadStateActions, false, 'redundant state.actions should be stripped on wire');
   assert.equal(res.answers.action.choice, 'a17');
   assert.equal(res.answers.effect_a17.choice, 'commit');
   assert.equal(res.answers.effect_a0.choice, 'advance');
+});
+
+test('OpenAIDecisionEngine sends caller-owned effect-like question names and state unchanged', async t => {
+  let seen;
+  const baseURL = await startMockOpenAI(t, (_req, body) => {
+    seen = JSON.parse(body.messages[1].content);
+    return { body: {
+      model: 'deepseek-chat',
+      choices: [{ message: { content: JSON.stringify({ answers: {
+        action: { choice: 'a', confidence: 0.8 },
+        effect_a: { choice: 'advance', confidence: 0.9 },
+        effect_b: { choice: 'yes', confidence: 0.7 },
+      } }) } }],
+      usage: { prompt_tokens: 10, completion_tokens: 3 },
+    } };
+  });
+  const engine = new OpenAIDecisionEngine({ baseURL, model: 'deepseek-chat' });
+  const a = { kind: 'click', label: 'preferred', enabled: false };
+  const request = {
+    state: { task: 'Consider only the preferred shortlist', actions: { a } },
+    questions: {
+      action: { type: 'choice', criteria: { a, b: { kind: 'click', label: 'alternate', enabled: true } } },
+      effect_a: { type: 'choice', instructions: 'Classify the preferred', criteria: { advance: 'advance', commit: 'commit' } },
+      effect_b: { type: 'choice', instructions: 'Evaluate alternate independently', criteria: { yes: 'yes', no: 'no' } },
+    },
+  };
+  const result = await engine.decide(request);
+  assert.deepEqual(seen, request);
+  assert.deepEqual(result.answers, {
+    action: { choice: 'a', confidence: 0.8 },
+    effect_a: { choice: 'advance', confidence: 0.9 },
+    effect_b: { choice: 'yes', confidence: 0.7 },
+  });
+});
+
+test('CachedDecisionEngine distinguishes identical caller JSON from runner-owned action effects', async t => {
+  let requests = 0;
+  const baseURL = await startMockOpenAI(t, (_req, body) => {
+    requests++;
+    const payload = JSON.parse(body.messages[1].content);
+    const answers = Object.hasOwn(payload.questions, 'action_effect')
+      ? { action: { choice: 'a0', confidence: 0.9 }, action_effect: { choice: 'commit', confidence: 0.8 } }
+      : { action: { choice: 'a0', confidence: 0.9 }, effect_a0: { choice: 'advance', confidence: 0.7 }, effect_a1: { choice: 'forbidden', confidence: 0.6 } };
+    return { body: { model: 'deepseek-chat', choices: [{ message: { content: JSON.stringify({ answers }) } }], usage: { prompt_tokens: 10, completion_tokens: 3 } } };
+  });
+  const cached = new CachedDecisionEngine(new OpenAIDecisionEngine({ baseURL, model: 'deepseek-chat' }));
+  const owned = runnerActions(2);
+  const raw = JSON.parse(JSON.stringify(owned));
+  assert.equal(JSON.stringify(owned), JSON.stringify(raw));
+  assert.equal((await cached.decide(owned)).answers.effect_a1.choice, 'advance');
+  assert.equal((await cached.decide(raw)).answers.effect_a1.choice, 'forbidden');
+  assert.equal(requests, 2);
+  assert.equal((await cached.decide(owned)).answers.effect_a0.choice, 'commit');
+  assert.equal((await cached.decide(raw)).answers.effect_a0.choice, 'advance');
+  assert.equal(requests, 2);
 });
 
 test('OpenAIDecisionEngine forwards extraBody and falls back when response_format returns HTTP 400', async t => {
@@ -278,17 +340,8 @@ test('OpenAIDecisionEngine.prepareRequest compacts before decideFrontier chunkin
   });
 
   const eng = new OpenAIDecisionEngine({ baseURL, model: 'deepseek-chat' });
-  const criteria = { __none__: 'none', __done__: 'done' };
-  const questions = { action: { type: 'choice', instructions: 'pick', criteria } };
-  for (let i = 0; i < 70; i++) {
-    criteria[`a${i}`] = { kind: 'click', target: { id: `e0_${i}`, name: `Action ${i}`, frame: 0 } };
-    questions[`effect_a${i}`] = {
-      type: 'choice',
-      instructions: `Classify a${i}`,
-      criteria: { advance: 'adv', commit: 'com', forbidden: 'forb' },
-    };
-  }
-  const req = { state: { task: 'dense', empty: '', disabled: false, flag: false, list: [], actions: criteria }, questions };
+  const req = runnerActions(70);
+  Object.assign(req.state, { empty: '', disabled: false, flag: false, list: [] });
 
   const usage = emptyDecisionUsage();
   const frontierRes = await decideFrontier(eng, req, { signal: new AbortController().signal, usage, maxRequests: 1 });
@@ -304,8 +357,9 @@ test('OpenAIDecisionEngine.prepareRequest compacts before decideFrontier chunkin
   assert.deepEqual(seenPayloads[0], seenPayloads[1], 'frontier and direct decide() must send identical compacted payloads');
   assert.deepEqual(Object.keys(seenPayloads[0].questions), ['action', 'action_effect']);
   assert.equal(Object.hasOwn(seenPayloads[0].state, 'actions'), false);
-  assert.equal(Object.hasOwn(seenPayloads[0].state, 'empty'), false);
-  assert.equal(Object.hasOwn(seenPayloads[0].state, 'disabled'), false);
+  assert.equal(seenPayloads[0].state.empty, '');
+  assert.equal(seenPayloads[0].state.disabled, false);
+  assert.deepEqual(seenPayloads[0].state.list, []);
   assert.equal(seenPayloads[0].state.flag, false);
 });
 

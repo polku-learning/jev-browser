@@ -12,6 +12,7 @@ import {
   BrowserError,
 } from '../dist/index.js';
 import { decideFrontier, emptyDecisionUsage } from '../dist/frontier.js';
+import { buildActionDecisionRequest } from '../dist/runner/prompts.js';
 import { engine, fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -222,13 +223,23 @@ test('trajectory 1-step self-healing repairs a renamed button in 1 Decision call
 
 test('TieredDecisionEngine keeps action and action_effect coherent when prepareRequest is active', async () => {
   const makeActionReq = (state = {}) => {
-    const criteria = { __none__: 'none', __done__: 'done' };
-    const questions = { action: { type: 'choice', instructions: 'pick', criteria } };
-    for (let i = 0; i < 40; i++) {
-      criteria[`a${i}`] = { kind: 'click', target: { id: `e0_${i}`, name: `Btn ${i}` } };
-      questions[`effect_a${i}`] = { type: 'choice', instructions: `Effect ${i}`, criteria: { advance: 'adv', commit: 'com', forbidden: 'forb' } };
-    }
-    return { state: { task: 'tiered-compact', actions: criteria, ...state }, questions };
+    const request = buildActionDecisionRequest({
+      instruction: 'Choose an observed action.',
+      phase: 'continue',
+      actions: new Map(Array.from({ length: 40 }, (_, i) => [
+        `a${i}`,
+        { kind: 'click', target: { id: `e0_${i}`, name: `Btn ${i}`, frame: 0, role: 'button', context: 'Controls' } },
+      ])),
+      bindings: {},
+      observed: { data: { url: 'https://example.test/', title: 'Controls', texts: [], elements: [] } },
+      inputs: [],
+      steps: [],
+      checkpoints: [],
+      hasUntil: false,
+      callerRejectedDone: false,
+    });
+    Object.assign(request.state, state);
+    return request;
   };
 
   let primaryLowKey = 'action';
@@ -312,4 +323,38 @@ test('TieredDecisionEngine keeps action and action_effect coherent when prepareR
   assert.deepEqual(mixedEscalationSeen[1].keys, ['action', 'action_effect']);
   assert.equal(r4.answers.action.choice, 'a7');
   assert.equal(r4.answers.effect_a7.choice, 'commit');
+});
+
+
+test('TieredDecisionEngine escalates caller effect-like questions independently of an unrelated low-confidence action', async () => {
+  const seen = [];
+  const request = {
+    state: { task: 'independent questions', actions: { a: 'A' } },
+    questions: {
+      action: { type: 'choice', criteria: { a: 'A', b: 'B' } },
+      effect_a: { type: 'choice', instructions: 'Classify one independent fact', criteria: { yes: 'yes', no: 'no' } },
+      action_effect: { type: 'choice', instructions: 'Classify a second fact', criteria: { yes: 'yes', no: 'no' } },
+    },
+  };
+  const tiered = new TieredDecisionEngine({
+    primary: { async decide() { return { answers: {
+      action: { choice: 'a', confidence: 0.4 },
+      effect_a: { choice: 'yes', confidence: 0.95 },
+      action_effect: { choice: 'no', confidence: 0.96 },
+    } }; } },
+    escalation: { async decide(req) {
+      seen.push(req);
+      const answers = Object.fromEntries(Object.keys(req.questions).map(id => [id, { choice: id === 'action' ? 'b' : 'yes', confidence: 0.9 }]));
+      return { answers };
+    } },
+    escalateBelowConfidence: 0.85,
+  });
+  const result = await decideFrontier(tiered, request, { signal: new AbortController().signal, usage: emptyDecisionUsage() });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], { state: request.state, questions: { action: request.questions.action } });
+  assert.deepEqual(result.answers, {
+    action: { choice: 'b', confidence: 0.9 },
+    effect_a: { choice: 'yes', confidence: 0.95 },
+    action_effect: { choice: 'no', confidence: 0.96 },
+  });
 });

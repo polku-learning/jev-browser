@@ -9,23 +9,27 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { inputAction, inspectCommitForm, matchesControl, readControl } from '../dist/bindings.js';
 import { wireDecisionRequest } from '../dist/decision.js';
+import { actionDescription, modelElement, modelFrame, modelTexts } from '../dist/actions.js';
+import { buildRegionDecisionRequest } from '../dist/runner/prompts.js';
+import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { runCommitPreCheck } from '../dist/runner/commit.js';
 import { diffStates } from '../dist/trace/diagnostics.js';
 import { replayTrace } from '../dist/trace/runner.js';
 
 const execFileAsync = promisify(execFile);
 
-test('#277: wireDecisionRequest omits main-frame DOM metadata frame:0 while preserving caller-owned frame:0 in state and criteria', () => {
+test('#277: owned model observations omit main-frame metadata before caller-safe wire serialization', () => {
+  const element = { id: 'e0_0', frame: 0, role: 'button', name: 'Go', context: 'Toolbar' };
   const request = {
     state: {
       context: { frame: 0, label: 'first animation frame' },
       page: {
-        elements: [{ id: 'e0_0', frame: 0, role: 'button', name: 'Go', context: 'Toolbar' }],
-        texts: [
+        elements: [modelElement(element)],
+        texts: modelTexts([
           { id: 't0_0', frame: 0, role: 'paragraph', text: 'Main', context: 'Body' },
           { id: 't1_0', frame: 1, role: 'paragraph', text: 'Child', context: 'Iframe' },
-        ],
-        records: [{ id: 'record0_0', frame: 0, context: 'Row 1', textIds: ['t0_0'] }],
+        ]),
+        records: [modelFrame({ id: 'record0_0', frame: 0, context: 'Row 1', textIds: ['t0_0'] })],
       },
     },
     questions: {
@@ -34,7 +38,7 @@ test('#277: wireDecisionRequest omits main-frame DOM metadata frame:0 while pres
         criteria: {
           first: { frame: 0 },
           second: { frame: 1 },
-          action: { kind: 'click', target: { id: 'e0_0', role: 'button', name: 'Go', context: 'Toolbar', frame: 0 } },
+          action: actionDescription({ kind: 'click', target: element }),
         },
       },
     },
@@ -50,7 +54,37 @@ test('#277: wireDecisionRequest omits main-frame DOM metadata frame:0 while pres
   assert.equal('frame' in wired.state.page.records[0], false);
   assert.equal('frame' in wired.questions.q.criteria.action.target, false);
   // Original request is unmutated.
-  assert.equal(request.state.page.elements[0].frame, 0);
+  assert.equal(element.frame, 0);
+  assert.equal(JSON.stringify(wired), JSON.stringify(request));
+  const regions = [{ id: 'r0', role: 'region', name: 'Main', context: 'Main', frame: 0 }, { id: 'r1', role: 'region', name: 'Child', context: 'Child', frame: 1 }];
+  const regionRequest = buildRegionDecisionRequest('pick', 'act', regions);
+  assert.equal(Object.hasOwn(regionRequest.state.regions[0], 'frame'), false);
+  assert.equal(Object.hasOwn(regionRequest.questions.region.criteria.r0, 'frame'), false);
+  assert.equal(regionRequest.questions.region.criteria.r1.frame, 1);
+  assert.equal(regions[0].frame, 0);
+});
+
+test('#277: coincidentally DOM-shaped caller JSON and ordinary false/empty values stay exact', () => {
+  const caller = { frame: 0, context: 'interview', role: 'teacher', id: 'candidate-1', disabled: false, selected: false, label: '', events: [] };
+  const ordinary = { state: { context: caller, actions: { callerTask: 'preserve me' }, simple: { frame: 0 } }, questions: { q: { type: 'choice', criteria: { candidate: caller } } } };
+  assert.deepEqual(wireDecisionRequest(ordinary), ordinary);
+  const openai = new OpenAIDecisionEngine({ baseURL: 'http://127.0.0.1:9/', model: 'fixture' });
+  assert.deepEqual(openai.prepareRequest(ordinary).request, ordinary);
+  const effect = { type: 'choice', criteria: { advance: 'advance', commit: 'commit' } };
+  const criteria = { a1: { name: 'First' }, a2: { name: 'Second' }, __none__: 'none' };
+  const questions = { action: { type: 'choice', criteria }, effect_a1: effect, effect_a2: effect };
+  const nonduplicate = openai.prepareRequest({ state: ordinary.state, questions }).request;
+  assert.deepEqual(nonduplicate.state, ordinary.state);
+  for (const actions of [
+    { a1: criteria.a1 },
+    { a1: criteria.a1, a2: criteria.a2 },
+    { ...criteria },
+    { a1: { ...criteria.a1, enabled: false } },
+  ]) {
+    const raw = { state: { ...ordinary.state, actions }, questions: { ...questions, effect_a2: { type: 'choice', instructions: 'Only classify the alternate', criteria: { yes: 'yes', no: 'no' } } } };
+    assert.deepEqual(openai.prepareRequest(raw).request, raw, 'caller state and criteria are opaque, even when actions coincide with offered choices');
+  }
+  assert.equal(caller.frame, 0);
 });
 
 test('#271: diffStates escapes dots, backslashes, and brackets so literal keys never collide with nested or array paths', () => {

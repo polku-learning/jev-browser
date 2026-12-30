@@ -339,7 +339,7 @@ export JEV_OPENAI_API_KEY=...
 export JEV_OPENAI_MODEL=deepseek-chat
 ```
 
-`OpenAIDecisionEngine` automatically collapses fanned-out `effect_*` questions into a single `action_effect` question and strips duplicate `state.actions` on the wire, supports `extraBody` (e.g. `{ thinking: { type: 'disabled' } }`), and falls back cleanly if an endpoint rejects `response_format` with HTTP 400.
+`OpenAIDecisionEngine` automatically collapses the runner's owned fanned-out `effect_*` questions into a single `action_effect` question and strips its duplicate `state.actions` on the wire; arbitrary caller decision state and criteria are kept unchanged. It supports `extraBody` (e.g. `{ thinking: { type: 'disabled' } }`), and falls back cleanly if an endpoint rejects `response_format` with HTTP 400.
 
 ### Semantic Trajectory Replay & Normalized Decision Cache (SQLite WAL / JSON)
 

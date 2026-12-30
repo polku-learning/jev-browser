@@ -15,9 +15,12 @@ export interface DecisionUsage {
   output_tokens: number;
 }
 
+/** Internal runner ownership, never inferred from or serialized into caller JSON. */
+export const actionEffectOwner = Symbol('runner-action-effect');
 export interface DecisionRequest {
   state: DecisionState;
   questions: Record<string, DecisionChoiceQuestion>;
+  [actionEffectOwner]?: true;
 }
 export interface DecisionResult {
   answers: Record<string, { choice: string; confidence: number }>;
@@ -56,27 +59,9 @@ const wireResult = z.object({
 });
 /** The whole-request budget shared by every decision call, measured on the wire form. */
 export const DECISION_REQUEST_BYTES = 128 * 1024;
-const isDomObservationMeta = (value: Record<string, DecisionJson>): boolean =>
-  value.frame === 0 &&
-  typeof value.context === 'string' &&
-  ((typeof value.role === 'string' && (typeof value.id === 'string' || typeof value.sourceId === 'string')) ||
-    Array.isArray(value.textIds) ||
-    Array.isArray(value.sources));
-const omitMainFrame = (value: DecisionJson): void => {
-  if (Array.isArray(value)) { for (const item of value) omitMainFrame(item); return; }
-  if (typeof value !== 'object' || value === null) return;
-  if (isDomObservationMeta(value)) delete value.frame;
-  for (const child of Object.values(value)) omitMainFrame(child);
-};
-/**
- * The form sent to Jev: `frame: 0` (the main frame) is omitted, and nothing else changes.
- * Every other field, value and key order stays exactly as built, because the model is sensitive to request shape.
- */
+/** Caller JSON is opaque here. Owned DOM observations are projected before assembling a request. */
 export function wireDecisionRequest(request: DecisionRequest): DecisionRequest {
-  const copy = JSON.parse(JSON.stringify(request)) as { state: DecisionJson; questions: Record<string, { criteria?: DecisionJson }> };
-  omitMainFrame(copy.state);
-  for (const question of Object.values(copy.questions)) if (question.criteria !== undefined) omitMainFrame(question.criteria);
-  return copy as unknown as DecisionRequest;
+  return JSON.parse(JSON.stringify(request)) as DecisionRequest;
 }
 export const decisionRequestBytes = (request: DecisionRequest): number => Buffer.byteLength(JSON.stringify(wireDecisionRequest(request)));
 const hostedOrigin = 'https://api.typesafe.ai';

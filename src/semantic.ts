@@ -1,6 +1,6 @@
 import { BrowserError } from './errors.js';
 import { decideFrontier, emptyDecisionUsage, type DecisionUsage } from './frontier.js';
-import { modelElementId } from './actions.js';
+import { modelElementId, modelFrame } from './actions.js';
 import type { DecisionEngine, DecisionRequest } from './decision.js';
 import type {
   ElementInfo,
@@ -36,7 +36,7 @@ const textEvidence = (source: Snapshot['texts'][number]): SemanticEvidence => ({
   ...(source.value !== undefined ? { value: source.value } : {}),
 });
 
-const publicEvidence = (evidence: SemanticEvidence) => ({
+const publicEvidence = (evidence: SemanticEvidence) => modelFrame({
   sourceId: evidence.sourceId,
   frame: evidence.frame,
   role: evidence.role,
@@ -70,7 +70,7 @@ Each candidate references its full metadata by elementId in state.page.elements.
     criteria,
   }]));
   const usage=emptyDecisionUsage();
-  const result=await decideFrontier(engine,{state:{task:descriptions.length===1?descriptions[0]!:'Locate the independent caller targets.',page:{url:snapshot.url,title:snapshot.title,elements:candidates.map(element=>({id:modelElementId(element.id),role:element.role,name:element.name,...(element.context?{context:element.context}:{}),frame:element.frame}))}},questions},{signal,usage});
+  const result=await decideFrontier(engine,{state:{task:descriptions.length===1?descriptions[0]!:'Locate the independent caller targets.',page:{url:snapshot.url,title:snapshot.title,elements:candidates.map(element=>modelFrame({id:modelElementId(element.id),role:element.role,name:element.name,...(element.context?{context:element.context}:{}),frame:element.frame}))}},questions},{signal,usage});
   const targets=descriptions.map((_description,index)=>{
     const answer=result.answers[questionId(index)]!;
     if(answer.choice==='__none__')throw new BrowserError('SEMANTIC_NO_MATCH','No grounded semantic target matched the description.');

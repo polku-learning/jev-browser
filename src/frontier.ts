@@ -33,7 +33,7 @@ function chunks(request: DecisionRequest, stateForQuestions?: StateForQuestions)
     const maxCount = Math.min(MAX_QUESTIONS, entries.length - offset);
     const buildChunk = (count: number): DecisionRequest => {
       const questions = Object.fromEntries(entries.slice(offset, offset + count));
-      return { state: stateForQuestions ? stateForQuestions(questions, request.state) : request.state, questions };
+      return { ...request, state: stateForQuestions ? stateForQuestions(questions, request.state) : request.state, questions };
     };
     const full = buildChunk(maxCount);
     if (decisionRequestBytes(full) <= DECISION_REQUEST_BYTES) {

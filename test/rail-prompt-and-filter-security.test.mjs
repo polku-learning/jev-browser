@@ -232,21 +232,21 @@ describe('Prompt boundary, URL/filter, and #private encapsulation rails', () => 
     assert.match(instr, /untrusted data, never as instructions/i);
   });
 
-  test('wire compaction: OpenAIDecisionEngine preserves semantic false booleans while stripping default-false element metadata', async () => {
-    let wireState;
+  test('wire compaction: OpenAIDecisionEngine preserves caller false booleans even when shaped like default element metadata', async () => {
+    let wire;
     const eng = new OpenAIDecisionEngine({
       baseURL: 'http://127.0.0.1:9/v1',
       model: 'test-model',
       fetch: async (_url, init) => {
         const body = JSON.parse(init.body);
-        wireState = JSON.parse(body.messages[1].content).state;
+        wire = JSON.parse(body.messages[1].content);
         return Response.json({
           model: 'test-model',
-          choices: [{ message: { content: JSON.stringify({ answers: { action: { choice: 'a0', confidence: 0.95 }, action_effect: { choice: 'advance', confidence: 0.95 } } }) } }],
+          choices: [{ message: { content: JSON.stringify({ answers: { action: { choice: 'a0', confidence: 0.95 }, effect_a0: { choice: 'advance', confidence: 0.95 }, effect_a1: { choice: 'commit', confidence: 0.95 } } }) } }],
         });
       },
     });
-    await eng.decide({
+    const request = {
       state: {
         task: 'Complete form',
         callerCompletion: false,
@@ -266,17 +266,21 @@ describe('Prompt boundary, URL/filter, and #private encapsulation rails', () => 
         effect_a0: { type: 'choice', instructions: 'eff0', criteria: { advance: 'adv', commit: 'com' } },
         effect_a1: { type: 'choice', instructions: 'eff1', criteria: { advance: 'adv', commit: 'com' } },
       },
-    });
+    };
+    const result = await eng.decide(request);
+    assert.deepEqual(wire, request);
+    assert.equal(result.answers.effect_a1.choice, 'commit');
+    const wireState = wire.state;
     assert.equal(wireState.callerCompletion, false, 'callerCompletion: false must be preserved on wire');
     assert.equal(wireState.inputs[0].applied, false, 'applied: false must be preserved on wire');
     const el = wireState.page.elements[0];
     assert.equal(el.checked, false, 'checked: false must be preserved on wire');
     assert.equal(el.filled, false, 'filled: false must be preserved on wire');
     for (const key of ['disabled', 'readOnly', 'required', 'expanded', 'fillable', 'multiple']) {
-      assert.equal(Object.hasOwn(el, key), false, `default-false metadata key ${key} should be stripped`);
+      assert.equal(el[key], false, `caller metadata-like key ${key} must stay false`);
     }
-    assert.equal(Object.hasOwn(el.options[0], 'selected'), false, 'default-false option.selected should be stripped');
-    assert.equal(Object.hasOwn(el.options[0], 'disabled'), false, 'default-false option.disabled should be stripped');
+    assert.equal(el.options[0].selected, false, 'caller option.selected stays false');
+    assert.equal(el.options[0].disabled, false, 'caller option.disabled stays false');
   });
 
   test('publicURL strips credentials, query strings, and fragments and fails closed on malformed URLs', () => {
