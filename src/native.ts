@@ -93,7 +93,8 @@ async function frameMatchesTarget(frame: Frame, selector: string, state: 'attach
     const count = await locator.count();
     if (state === 'attached' || state === 'detached') return count > 0;
     if (count === 0) return false;
-    return await locator.first().isVisible();
+    for (const match of await locator.all()) if (await match.isVisible()) return true;
+    return false;
   } catch (error) {
     if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
     throw error;
@@ -332,7 +333,6 @@ export class NativeBrowser extends BrowserEvents {
       }
       case 'wait_for': {
         const deadline = performance.now() + op.timeoutMs;
-        const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
         if (c.time !== undefined) await delay(c.time * 1000, undefined, { signal: op.signal });
         if (c.frame !== undefined) {
           const frame = page.frames()[c.frame];
@@ -345,7 +345,10 @@ export class NativeBrowser extends BrowserEvents {
             const textGone = c.textGone;
             await waitForCondition(async () => !(await frameHasVisibleText(frame, textGone)), deadline, op.signal);
           }
-          if (c.target !== undefined) await frame.locator(c.target).waitFor({ timeout: remaining(), signal: op.signal, state: c.state ?? 'visible' });
+          if (c.target !== undefined) {
+            const selector = c.target, state = c.state ?? 'visible', wantPresent = state === 'visible' || state === 'attached';
+            await waitForCondition(async () => wantPresent === await frameMatchesTarget(frame, selector, state), deadline, op.signal);
+          }
           return { status: 'complete', reason: 'verified' };
         }
         if (c.text !== undefined) {
