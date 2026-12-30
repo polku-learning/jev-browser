@@ -1,4 +1,3 @@
-/// <reference lib="esnext.disposable" preserve="true" />
 import type { Page } from 'playwright-core';
 import type { z } from 'zod';
 import type { DecisionEngine } from './decision.js';
@@ -353,7 +352,7 @@ export class JevBrowser {
 
   async readPage(options: OperationOptions & { maxChars?: number } = {}): Promise<ReadPageResult> {
     const maxChars = Math.min(Math.max(options.maxChars ?? 12_000, 200), 100_000);
-    return this.exclusive(options, () => extractPageContent(this.page, maxChars), 'read');
+    return this.exclusive(options, operation => extractPageContent(this.page, maxChars, operation), 'read');
   }
 
   async webmcp(

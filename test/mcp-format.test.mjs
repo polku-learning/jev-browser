@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { JevBrowser } from '../dist/index.js';
+import { formatMcpResult } from '../dist/mcp-format.js';
 import { createMcpServer } from '../dist/mcp.js';
 import { fixtureBrowser, httpServer } from './helpers.mjs';
 
@@ -22,6 +23,43 @@ async function connectMcp(t, core, options = {}) {
   await client.connect(ct);
   return { client, tools: (await client.listTools()).tools };
 }
+
+test('text-only responses retain non-duplicated read and result metadata', () => {
+  const read = { url: 'https://example.test/', title: 'T', headings: ['H'], text: 'x'.repeat(200), length: 201, truncated: true };
+  for (const structuredContent of [true, false]) {
+    const result = formatMcpResult('read', read, { structuredContent });
+    assert.equal(result.content[0].text, read.text);
+    const metadata = JSON.parse(result.content[1].text);
+    assert.equal(metadata.length, 201);
+    assert.equal(metadata.truncated, true);
+    assert.equal(metadata.url, read.url);
+    assert.equal('text' in metadata, false);
+    if (structuredContent) assert.equal(result.structuredContent.text, read.text);
+    else assert.equal(result.structuredContent, undefined);
+  }
+  const found = formatMcpResult('find_elements', { url: read.url, title: 'T', total: 3, truncated: false, compact: '@e1 button' }, { structuredContent: false });
+  const metadata = JSON.parse(found.content[1].text);
+  assert.equal(metadata.total, 3);
+  assert.equal('compact' in metadata, false);
+});
+
+test('image-shaped extracted JSON is preserved while typed batch images are normalized', () => {
+  const catalog = { data: { mimeType: 'image/png', data: 120 }, diagram: { mimeType: 'image/png', data: 'diagram.png' } };
+  const direct = formatMcpResult('extract', catalog);
+  assert.deepEqual(direct.structuredContent, catalog);
+  assert.equal(direct.content.some(block => block.type === 'image'), false);
+  const batch = formatMcpResult('batch_execute', {
+    status: 'complete',
+    results: [
+      { index: 0, command: 'extract', ok: true, result: catalog },
+      { index: 1, command: 'screenshot', ok: true, result: { mimeType: 'image/png', data: 'actual-image' } },
+    ],
+  });
+  assert.deepEqual(batch.structuredContent.results[0].result, catalog);
+  assert.equal(batch.structuredContent.results[1].result.data, undefined);
+  assert.equal(batch.structuredContent.results[1].result.imageIndex, 0);
+  assert.equal(batch.content.filter(block => block.type === 'image').length, 1);
+});
 
 test('compact snapshot/diff/find_elements and browser_read emit raw unescaped redacted multiline text', async t => {
   const browser = await fixtureBrowser();

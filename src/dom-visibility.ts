@@ -1,4 +1,3 @@
-// Pure browser visibility and filtered text walker. Zero Node imports.
 import { isInaccessible } from 'dom-accessibility-api';
 
 const NON_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'TITLE', 'LINK']);
@@ -8,7 +7,6 @@ const LENGTH_RE = /^(-?(?:\d+\.?\d*|\.\d+))(%|px)?$/i;
 
 export const normalizeText = (text: string | null | undefined): string => (text ?? '').replace(/\s+/g, ' ').trim();
 
-/** Editable content and native option labels are values, not surrounding context. */
 const valueHost = (el: Element): boolean =>
   VALUE_HOST_TAGS.has(el.tagName) || (el instanceof HTMLElement && el.isContentEditable);
 
@@ -185,16 +183,10 @@ export function isVisuallyHidden(el: Element): boolean {
   return isVisuallyHiddenTree(el);
 }
 
-/** Strict visual visibility: rejects inert, inaccessible, unrendered, zero-opacity, and clipped-out elements. */
 export function visible(el: Element): boolean {
   return !inert(el) && !isInaccessible(el) && el.getClientRects().length > 0 && !isVisuallyHidden(el);
 }
 
-/**
- * Returns the first visible associated `<label>` for a visually hidden native checkbox or radio,
- * or `null` when the element is strictly visible, not a checkable input, inside a hidden container,
- * or has no visible `HTMLLabelElement` with `label.control === el`.
- */
 export function hiddenCheckableLabel(el: Element): HTMLLabelElement | null {
   if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) return null;
   if (inert(el) || isInaccessible(el) || el.getClientRects().length === 0) return null;
@@ -203,22 +195,17 @@ export function hiddenCheckableLabel(el: Element): HTMLLabelElement | null {
   if (parent && isVisuallyHidden(parent)) return null;
   if (!el.labels) return null;
   for (const label of Array.from(el.labels)) {
-    if (label instanceof HTMLLabelElement && label.control === el && visible(label)) {
+    if (label instanceof HTMLLabelElement && label.control === el && visible(label) && getComputedStyle(label).pointerEvents !== 'none') {
       return label;
     }
   }
   return null;
 }
 
-/**
- * Preserves legitimate screen-reader-only native checkboxes and radios paired with a visible `<label>`,
- * while rejecting hidden inputs inside hidden containers, unlabeled inputs, or `aria-labelledby`-only inputs.
- */
 function isLabeledHiddenCheckable(el: Element): boolean {
   return hiddenCheckableLabel(el) !== null;
 }
 
-/** Control eligibility: strictly visible elements plus sr-only checkboxes/radios with a visible label. */
 export function controlVisible(el: Element): boolean {
   return visible(el) || isLabeledHiddenCheckable(el);
 }
@@ -253,7 +240,6 @@ function walkVisibleText(el: Element, style: CSSStyleDeclaration, excludeValueHo
   return parts.join('');
 }
 
-/** Shared visibility-filtered DOM text walker; skips inert, aria-hidden, and visually hidden subtrees. */
 export function visibleText(el: Element | null | undefined, options?: { excludeValueHosts?: boolean }): string {
   if (!el || NON_TEXT_TAGS.has(el.tagName)) return '';
   const excludeValueHosts = options?.excludeValueHosts === true;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { parseCLI } from './cli-options.js';
+import { assertMcpOptions, parseCLI } from './cli-options.js';
 import { capabilityNames } from './capabilities.js';
 import { assertNoMcpPositionals, reportStdioError, startMcpStdio } from './stdio.js';
 import { version } from './version.js';
@@ -12,6 +12,7 @@ Options:
   --url URL                    Initial page URL opened when the browser launches
   --tool-profile full|compact|minimal
                                MCP startup tool catalog profile (default full)
+  --no-structured-content       Omit structuredContent from MCP tool responses
   --browser chromium|firefox|webkit  --headed
   --cdp-endpoint URL  --ws-endpoint URL  --user-data-dir DIR
   --storage-state FILE  --storage-state-ttl-ms N  --safety-policy-file FILE  --output-dir DIR
@@ -42,6 +43,7 @@ function main(): void {
     process.stdout.write(help);
     return;
   }
+  assertMcpOptions(values);
   assertNoMcpPositionals(positionals);
   startMcpStdio(
     options,

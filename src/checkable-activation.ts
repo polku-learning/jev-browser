@@ -42,11 +42,6 @@ const INTERACTIVE_DESCENDANT_SELECTOR = [
   '[role="switch"]',
 ].join(',');
 
-/**
- * Resolves a visually hidden native checkbox or radio to its visible associated `<label>` handle.
- * Returns `null` for strictly visible controls, non-checkables, or unmatched/ambiguous locators so
- * callers fall through to direct Playwright execution.
- */
 async function resolveHiddenCheckable(
   target: Target,
   time: TimeOptions,
@@ -104,14 +99,9 @@ async function resolveHiddenCheckable(
   }
 }
 
-/**
- * When a `<label>` contains nested interactive descendants (such as `<a href>`), computes a click
- * point inside the `<label>` that avoids every interactive descendant's client rects so clicking
- * toggles the associated checkable instead of activating the nested link or button.
- */
 async function findSafeLabelClickPosition(
   label: ElementHandle<HTMLLabelElement>,
-): Promise<{ x: number; y: number } | undefined> {
+): Promise<{ x: number; y: number } | null | undefined> {
   return label.evaluate((el, interactiveSelector) => {
     const control = el.control;
     const descendants = Array.from(el.querySelectorAll('*'));
@@ -121,7 +111,7 @@ async function findSafeLabelClickPosition(
     if (interactive.length === 0) return undefined;
 
     const labelRect = el.getBoundingClientRect();
-    if (labelRect.width <= 0 || labelRect.height <= 0) return undefined;
+    if (labelRect.width <= 0 || labelRect.height <= 0) return null;
 
     const style = getComputedStyle(el);
     const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0;
@@ -153,7 +143,6 @@ async function findSafeLabelClickPosition(
       return false;
     };
 
-    // 1. Prefer visible non-interactive text nodes inside the label.
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       if (!node.textContent || !node.textContent.trim() || isInsideInteractive(node)) continue;
@@ -166,7 +155,6 @@ async function findSafeLabelClickPosition(
       }
     }
 
-    // 2. Next prefer non-interactive child elements (e.g. custom checkbox indicator spans).
     for (const child of descendants) {
       if (child === control || isInteractiveElement(child) || isInsideInteractive(child)) continue;
       if (interactive.some(node => child.contains(node))) continue;
@@ -177,7 +165,6 @@ async function findSafeLabelClickPosition(
       }
     }
 
-    // 3. Fallback: sample a grid across the label's own client rects.
     const steps = [0.1, 0.25, 0.5, 0.75, 0.9];
     for (const rect of Array.from(el.getClientRects())) {
       if (rect.width <= 0 || rect.height <= 0) continue;
@@ -189,7 +176,7 @@ async function findSafeLabelClickPosition(
       }
     }
 
-    return undefined;
+    return null;
   }, INTERACTIVE_DESCENDANT_SELECTOR);
 }
 
@@ -198,6 +185,7 @@ async function clickResolvedLabel(
   options: ClickOptions,
 ): Promise<void> {
   const position = options.position ?? (await findSafeLabelClickPosition(label));
+  if (position === null) throw new BrowserError('INVALID_ARGUMENT', 'The associated label has no safe clickable area outside its interactive content.');
   await label.click(position ? { ...options, position } : options);
 }
 
@@ -213,11 +201,6 @@ async function readCheckableState(input: ElementHandle<Element>): Promise<Checka
   });
 }
 
-/**
- * Sets checked state on a checkbox or radio. Strictly visible inputs use Playwright's native
- * `setChecked`; visually hidden checkables with a visible associated `<label>` click that label
- * with standard Playwright hit-testing (never `force: true`) and verify the resulting state.
- */
 export async function setCheckedOrActivateHiddenCheckable(
   target: Target,
   desired: boolean,
@@ -270,11 +253,6 @@ export async function setCheckedOrActivateHiddenCheckable(
   }
 }
 
-/**
- * Clicks an element. When the target is a visually hidden native checkbox or radio (including
- * indeterminate `'mixed'` checkboxes), clicks its visible associated `<label>` with standard
- * Playwright hit-testing and the caller's click options.
- */
 export async function clickOrActivateHiddenCheckable(
   target: Target,
   options: ClickOptions,
@@ -286,6 +264,11 @@ export async function clickOrActivateHiddenCheckable(
   }
 
   try {
+    const state = await readCheckableState(resolved.input);
+    if (state?.disabled) {
+      await resolved.input.waitForElementState('enabled', { timeout: options.timeout });
+      options.signal.throwIfAborted();
+    }
     await clickResolvedLabel(resolved.label, options);
   } finally {
     await resolved.dispose();

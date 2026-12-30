@@ -11,7 +11,7 @@ import { parseCommand, executeCommand, commandSchemas } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
 import { assertNoMcpPositionals, reportStdioError, startMcpStdio } from './stdio.js';
 import { openSession, sendSession, listSessions, hasSession } from './sessions.js';
-import { parseCLI, commandFromCLI, positive, readJSON, isMcpCommand } from './cli-options.js';
+import { assertMcpOptions, parseCLI, commandFromCLI, positive, readJSON, isMcpCommand } from './cli-options.js';
 import { installBrowser } from './install.js';
 import { capabilityNames, requireCapability } from './capabilities.js';
 import { version } from './version.js';
@@ -136,6 +136,7 @@ async function main(): Promise<void> {
     return;
   }
   if (name === 'mcp') {
+    assertMcpOptions(values);
     assertNoMcpPositionals(words);
     startMcpStdio(
       options,
@@ -160,14 +161,12 @@ async function main(): Promise<void> {
   const browser = session ? undefined : await JevBrowser.launch(options);
   const execute = (request: ReturnType<typeof parseCommand>) => {
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(options.timeoutMs ?? 300_000)]);
-    // A named session enforces the capabilities fixed when it was opened.
     if (session) return sendSession(session, request, signal);
     if (!browser!.screenOnly) requireCapability(capabilities, request.command);
     return executeCommand(browser!, request, signal, capabilities);
   };
   try {
     if (values.url && !['goto', 'navigate'].includes(name!)) {
-      // Fresh launch URL is trusted setup; named-session commands remain restricted.
       if (browser?.screenOnly) await browser.goto(values.url);
       else await execute(parseCommand({ command: 'goto', url: values.url }));
     }

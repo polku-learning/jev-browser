@@ -22,6 +22,7 @@ export type NormalizedResult =
   | { kind: 'json'; metadata: Record<string, unknown>; images: McpImageBlock[] };
 
 const COMPACT_COMMANDS = new Set(['snapshot', 'snapshot_diff', 'find_elements']);
+const IMAGE_COMMANDS = new Set(['screenshot', 'take_screenshot', 'screen']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -64,16 +65,16 @@ function buildImageMetadata(image: Record<string, unknown>): {
   return { rawMeta, hasExtraMeta };
 }
 
-function extractImagesRecursive(value: unknown, images: McpImageBlock[], seen: WeakSet<object>): unknown {
+function extractImagesRecursive(value: unknown, images: McpImageBlock[], seen: WeakSet<object>, extractImages = true): unknown {
   if (!value || typeof value !== 'object') return value;
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map(item => extractImagesRecursive(item, images, seen));
+      return value.map(item => extractImagesRecursive(item, images, seen, extractImages));
     }
     const obj = value as Record<string, unknown>;
-    if (Array.isArray(obj.frames) && obj.frames.some(isScreenFrame)) {
+    if (extractImages && Array.isArray(obj.frames) && obj.frames.some(isScreenFrame)) {
       const imageIndices: number[] = [];
       const strippedFrames = obj.frames.map(frame => {
         if (isScreenFrame(frame)) {
@@ -82,22 +83,22 @@ function extractImagesRecursive(value: unknown, images: McpImageBlock[], seen: W
             images.push({ type: 'image', data: frame.data, mimeType: frame.mimeType });
           }
           const { data: _data, path: _path, ...rest } = frame;
-          return extractImagesRecursive(rest, images, seen);
+          return extractImagesRecursive(rest, images, seen, extractImages);
         }
-        return extractImagesRecursive(frame, images, seen);
+        return extractImagesRecursive(frame, images, seen, extractImages);
       });
       const out: Record<string, unknown> = {};
       for (const [key, entry] of Object.entries(obj)) {
-        out[key] = key === 'frames' ? strippedFrames : extractImagesRecursive(entry, images, seen);
+        out[key] = key === 'frames' ? strippedFrames : extractImagesRecursive(entry, images, seen, extractImages);
       }
       out.imageIndices = imageIndices;
       return out;
     }
-    if (isImagePayload(obj)) {
+    if (extractImages && isImagePayload(obj)) {
       const { data, ...rest } = obj;
       const out: Record<string, unknown> = {};
       for (const [key, entry] of Object.entries(rest)) {
-        out[key] = extractImagesRecursive(entry, images, seen);
+        out[key] = extractImagesRecursive(entry, images, seen, extractImages);
       }
       if (obj.unchanged !== true && typeof data === 'string' && data.length > 0) {
         const imageIndex = images.length;
@@ -111,12 +112,26 @@ function extractImagesRecursive(value: unknown, images: McpImageBlock[], seen: W
     }
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(obj)) {
-      out[key] = extractImagesRecursive(entry, images, seen);
+      out[key] = extractImagesRecursive(entry, images, seen, extractImages);
     }
     return out;
   } finally {
     seen.delete(value);
   }
+}
+
+function extractBatchImages(result: object, images: McpImageBlock[]): Record<string, unknown> {
+  const stripped = extractImagesRecursive(result, images, new WeakSet(), false) as Record<string, unknown>;
+  if (!Array.isArray(stripped.results)) return stripped;
+  const originalSteps = (result as Record<string, unknown>).results;
+  if (!Array.isArray(originalSteps)) return stripped;
+  for (let index = 0; index < originalSteps.length; index++) {
+    const step = originalSteps[index];
+    const strippedStep = stripped.results[index];
+    if (!isRecord(step) || !IMAGE_COMMANDS.has(String(step.command)) || !isRecord(step.result) || !isRecord(strippedStep)) continue;
+    strippedStep.result = extractImagesRecursive(step.result, images, new WeakSet());
+  }
+  return stripped;
 }
 
 export function normalizeMcpResult(name: string, result: object, redact = true): NormalizedResult {
@@ -168,13 +183,13 @@ export function normalizeMcpResult(name: string, result: object, redact = true):
 
   if (name === 'batch_execute') {
     const images: McpImageBlock[] = [];
-    const stripped = extractImagesRecursive(result, images, new WeakSet()) as Record<string, unknown>;
+    const stripped = extractBatchImages(result, images);
     const metadata = (redact ? redactSecrets(stripped) : stripped) as Record<string, unknown>;
     return { kind: 'batch', metadata, images };
   }
 
   const images: McpImageBlock[] = [];
-  const stripped = extractImagesRecursive(result, images, new WeakSet()) as Record<string, unknown>;
+  const stripped = extractImagesRecursive(result, images, new WeakSet(), false) as Record<string, unknown>;
   const metadata = (redact ? redactSecrets(stripped) : stripped) as Record<string, unknown>;
   return { kind: 'json', metadata, images };
 }
@@ -186,9 +201,13 @@ export function formatMcpResult(name: string, result: object, options: McpFormat
 
   let content: McpContentBlock[];
   switch (normalized.kind) {
-    case 'raw_text':
+    case 'raw_text': {
       content = [{ type: 'text', text: normalized.text }];
+      const bodyKey = name === 'read' ? 'text' : 'compact';
+      const metadata = Object.fromEntries(Object.entries(normalized.metadata).filter(([key]) => key !== bodyKey));
+      if (Object.keys(metadata).length) content.push({ type: 'text', text: JSON.stringify(metadata) });
       break;
+    }
     case 'screen':
       content = [{ type: 'text', text: JSON.stringify(normalized.metadata) }, ...normalized.images];
       break;
