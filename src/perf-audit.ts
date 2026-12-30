@@ -28,6 +28,8 @@ export interface PerfAuditResult {
   url: string;
   title: string;
   throttle: 'none' | 'mobile';
+  requestedThrottle?: 'none' | 'mobile';
+  throttleWarning?: string;
   timing: {
     ttfbMs: number;
     domContentLoadedMs: number;
@@ -47,8 +49,11 @@ export interface PerfAuditResult {
   resources: {
     totalCount: number;
     totalTransferBytes: number;
-    byType: Record<string, { count: number; bytes: number }>;
-    largest: Array<{ name: string; type: string; bytes: number; durationMs: number }>;
+    totalEncodedBodyBytes: number;
+    cachedCount: number;
+    opaqueCount: number;
+    byType: Record<string, { count: number; bytes: number; encodedBytes: number }>;
+    largest: Array<{ name: string; type: string; bytes: number; encodedBytes: number; durationMs: number }>;
   };
   memory?: {
     usedJSHeapMB: number;
@@ -87,15 +92,22 @@ export async function runPerfAudit(
   runtimeHealth?: { consoleErrors?: string[]; failedRequests?: Array<{ url: string; method?: string; status?: number; failure?: string }> },
 ): Promise<PerfAuditResult> {
   const sampleFpsMs = Math.min(Math.max(options.sampleFpsMs ?? 400, 100), 2000);
-  const throttle = options.throttle ?? 'none';
+  const requestedThrottle = options.throttle ?? 'none';
+  let appliedThrottle: 'none' | 'mobile' = 'none';
+  let throttleWarning: string | undefined;
 
   let cdp: Awaited<ReturnType<ReturnType<Page['context']>['newCDPSession']>> | undefined;
-  if (throttle === 'mobile') {
+  if (requestedThrottle === 'mobile') {
     try {
       cdp = await page.context().newCDPSession(page);
       await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+      appliedThrottle = 'mobile';
     } catch {
-      cdp = undefined;
+      if (cdp) {
+        await cdp.detach().catch(() => undefined);
+        cdp = undefined;
+      }
+      throttleWarning = 'CDP CPU throttling unavailable; measured unthrottled.';
     }
   }
 
@@ -108,7 +120,7 @@ export async function runPerfAudit(
       // Collect buffered LCP / CLS / LongTask entries when supported
       let lcpMs: number | undefined;
       let lcpElement: string | undefined;
-      let cls = 0;
+      const layoutShifts: Array<{ startTime: number; value: number }> = [];
       let longTaskCount = 0;
       let longTaskTotalMs = 0;
       const collectBuffered = (type: string, cb: (entry: PerformanceEntry) => void) => {
@@ -129,12 +141,31 @@ export async function runPerfAudit(
       });
       collectBuffered('layout-shift', (e) => {
         const entry = e as PerformanceEntry & { value?: number; hadRecentInput?: boolean };
-        if (!entry.hadRecentInput && typeof entry.value === 'number') cls += entry.value;
+        if (!entry.hadRecentInput && typeof entry.value === 'number' && entry.value > 0) {
+          layoutShifts.push({ startTime: entry.startTime, value: entry.value });
+        }
       });
       collectBuffered('longtask', (e) => {
         longTaskCount++;
         longTaskTotalMs += e.duration;
       });
+
+      // Core Web Vitals CLS: max session window (gap < 1000ms, total window span < 5000ms)
+      layoutShifts.sort((a, b) => a.startTime - b.startTime);
+      let cls = 0;
+      let sessionValue = 0;
+      let sessionStart = 0;
+      let prevStart = 0;
+      for (const shift of layoutShifts) {
+        if (sessionValue > 0 && shift.startTime - prevStart < 1000 && shift.startTime - sessionStart < 5000) {
+          sessionValue += shift.value;
+        } else {
+          sessionValue = shift.value;
+          sessionStart = shift.startTime;
+        }
+        prevStart = shift.startTime;
+        if (sessionValue > cls) cls = sessionValue;
+      }
 
       // Sample rAF FPS & dropped frames (> 33.4ms = missed 30fps+ frame, > 20ms = jank at 60fps)
       const deltas: number[] = [];
@@ -154,26 +185,43 @@ export async function runPerfAudit(
       const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? mean;
       const droppedFrames = deltas.filter(d => d > 24).length;
 
-      // Resource breakdown
+      // Resource breakdown (preserve 0 transferSize for cached same-origin assets; separate opaque cross-origin entries)
       const resEntries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
-      const byType: Record<string, { count: number; bytes: number }> = {};
+      const byType: Record<string, { count: number; bytes: number; encodedBytes: number }> = {};
       let totalTransferBytes = 0;
-      const largestRaw: Array<{ name: string; type: string; bytes: number; durationMs: number }> = [];
+      let totalEncodedBodyBytes = 0;
+      let cachedCount = 0;
+      let opaqueCount = 0;
+      const largestRaw: Array<{ name: string; type: string; bytes: number; encodedBytes: number; durationMs: number }> = [];
       for (const r of resEntries) {
-        const bytes = r.transferSize || r.encodedBodySize || 0;
+        const bytes = typeof r.transferSize === 'number' && Number.isFinite(r.transferSize) && r.transferSize >= 0 ? r.transferSize : 0;
+        const encodedBytes = typeof r.encodedBodySize === 'number' && Number.isFinite(r.encodedBodySize) && r.encodedBodySize >= 0 ? r.encodedBodySize : 0;
+        const decodedBytes = typeof r.decodedBodySize === 'number' && Number.isFinite(r.decodedBodySize) && r.decodedBodySize >= 0 ? r.decodedBodySize : 0;
+        let isCrossOrigin = false;
+        try {
+          isCrossOrigin = new URL(r.name, location.href).origin !== location.origin;
+        } catch { /* ignore invalid URLs */ }
+        if (bytes === 0 && encodedBytes > 0) {
+          cachedCount++;
+        } else if (bytes === 0 && encodedBytes === 0 && decodedBytes === 0 && isCrossOrigin) {
+          opaqueCount++;
+        }
         const type = r.initiatorType || 'other';
         totalTransferBytes += bytes;
-        const bucket = byType[type] ?? (byType[type] = { count: 0, bytes: 0 });
+        totalEncodedBodyBytes += encodedBytes;
+        const bucket = byType[type] ?? (byType[type] = { count: 0, bytes: 0, encodedBytes: 0 });
         bucket.count++;
         bucket.bytes += bytes;
+        bucket.encodedBytes += encodedBytes;
         largestRaw.push({
           name: r.name.slice(0, 120),
           type,
           bytes,
+          encodedBytes,
           durationMs: Math.round(r.duration),
         });
       }
-      largestRaw.sort((a, b) => b.bytes - a.bytes);
+      largestRaw.sort((a, b) => b.bytes - a.bytes || b.encodedBytes - a.encodedBytes);
 
       // Collect Server-Timing from document navigation & resource responses
       const serverTiming: ServerTimingMetric[] = [];
@@ -223,6 +271,9 @@ export async function runPerfAudit(
         resources: {
           totalCount: resEntries.length,
           totalTransferBytes,
+          totalEncodedBodyBytes,
+          cachedCount,
+          opaqueCount,
           byType,
           largest: largestRaw.slice(0, 10),
         },
@@ -237,10 +288,13 @@ export async function runPerfAudit(
       };
     }, sampleFpsMs);
 
-    const failedRequests = (runtimeHealth?.failedRequests ?? []).slice(-30);
-    const consoleErrors = (runtimeHealth?.consoleErrors ?? []).slice(-30);
-    const http4xxCount = failedRequests.filter(r => typeof r.status === 'number' && r.status >= 400 && r.status < 500).length;
-    const http5xxCount = failedRequests.filter(r => typeof r.status === 'number' && r.status >= 500).length;
+    const allFailedRequests = runtimeHealth?.failedRequests ?? [];
+    const allConsoleErrors = runtimeHealth?.consoleErrors ?? [];
+    const failedRequests = allFailedRequests.slice(-30);
+    const consoleErrors = allConsoleErrors.slice(-30);
+    const http4xxCount = allFailedRequests.filter(r => typeof r.status === 'number' && r.status >= 400 && r.status < 500).length;
+    const http5xxCount = allFailedRequests.filter(r => typeof r.status === 'number' && r.status >= 500).length;
+    const consoleErrorCount = allConsoleErrors.length;
     const violations: string[] = [];
     const budgets = options.budgets;
     if (budgets?.maxTtfbMs !== undefined && measured.timing.ttfbMs > budgets.maxTtfbMs) {
@@ -259,18 +313,19 @@ export async function runPerfAudit(
     if (budgets?.failOn5xx !== false && http5xxCount > 0) {
       violations.push(`Detected ${http5xxCount} HTTP 5xx response(s)`);
     }
-    if (budgets?.failOnConsoleError && consoleErrors.length > 0) {
-      violations.push(`Detected ${consoleErrors.length} console error(s)`);
+    if (budgets?.failOnConsoleError && consoleErrorCount > 0) {
+      violations.push(`Detected ${consoleErrorCount} console error(s)`);
     }
 
     const result: PerfAuditResult = {
       url: publicURL(page.url()),
-      throttle,
+      throttle: appliedThrottle,
+      ...(throttleWarning ? { requestedThrottle, throttleWarning } : {}),
       ...measured,
       health: {
         http4xxCount,
         http5xxCount,
-        consoleErrorCount: consoleErrors.length,
+        consoleErrorCount,
         failedRequests,
         consoleErrors,
       },

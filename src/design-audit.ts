@@ -1,4 +1,5 @@
 import type { Page } from 'playwright-core';
+import { BrowserError } from './errors.js';
 import { publicURL } from './observation.js';
 
 export type ViewportPreset = 'mobile' | 'tablet' | 'desktop';
@@ -112,7 +113,8 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       while (cur) {
         const bg = parseRgba(window.getComputedStyle(cur).backgroundColor);
         if (bg && bg[3] > 0.1) return [bg[0], bg[1], bg[2]];
-        cur = cur.parentElement;
+        const root = cur.getRootNode();
+        cur = cur.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
       }
       return scheme === 'dark' ? [18, 18, 18] : [255, 255, 255];
     };
@@ -145,7 +147,15 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
     };
 
     const docOverflow = Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth));
-    const allElements = Array.from(document.querySelectorAll('*'));
+    const allElements: Element[] = [];
+    const collectOpen = (root: Document | ShadowRoot) => {
+      for (const el of Array.from(root.querySelectorAll('*'))) {
+        allElements.push(el);
+        if (el.shadowRoot) collectOpen(el.shadowRoot);
+      }
+    };
+    collectOpen(document);
+    const interactiveRoles = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'switch', 'combobox', 'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option']);
     const interactiveRects: Array<{ el: Element; sel: string; rect: DOMRect }> = [];
 
     for (const el of allElements) {
@@ -185,7 +195,7 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
         }
       }
 
-      // 3. Text clipping inside overflow:hidden containers
+      // 3. Text clipping inside overflow:hidden/clip containers
       const directText = Array.from(el.childNodes)
         .filter(n => n.nodeType === Node.TEXT_NODE)
         .map(n => (n.textContent || '').trim())
@@ -193,7 +203,10 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
         .trim();
 
       if (directText.length >= 2) {
-        if ((style.overflowX === 'hidden' || style.overflow === 'hidden') && el.scrollWidth > el.clientWidth + 3 && el.clientWidth > 0) {
+        const clipsX = style.overflowX === 'hidden' || style.overflowX === 'clip' || style.overflow === 'hidden' || style.overflow === 'clip';
+        const clipsY = style.overflowY === 'hidden' || style.overflowY === 'clip' || style.overflow === 'hidden' || style.overflow === 'clip';
+        const isLineClamped = style.display === '-webkit-box' && Number.parseInt(style.getPropertyValue('-webkit-line-clamp'), 10) > 0;
+        if (clipsX && el.scrollWidth > el.clientWidth + 3 && el.clientWidth > 0) {
           push({
             kind: 'text_clipped',
             severity: 'warning',
@@ -201,6 +214,15 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
             ...(comp ? { component: comp } : {}),
             message: `Text clipped horizontally (scrollWidth=${el.scrollWidth}px > clientWidth=${el.clientWidth}px).`,
             styles: { overflow: style.overflow, whiteSpace: style.whiteSpace, width: style.width, fontSize: style.fontSize },
+          });
+        } else if (clipsY && !isLineClamped && el.scrollHeight > el.clientHeight + 3 && el.clientHeight > 0) {
+          push({
+            kind: 'text_clipped',
+            severity: 'warning',
+            selector: sel,
+            ...(comp ? { component: comp } : {}),
+            message: `Text clipped vertically (scrollHeight=${el.scrollHeight}px > clientHeight=${el.clientHeight}px).`,
+            styles: { overflowY: style.overflowY, height: style.height, lineHeight: style.lineHeight, fontSize: style.fontSize },
           });
         }
 
@@ -240,7 +262,8 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
 
       // 6. Interactive controls: touch target & overlap tracking
-      const isInteractive = ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag) || el.getAttribute('role') === 'button';
+      const role = (el.getAttribute('role') ?? '').trim().toLowerCase();
+      const isInteractive = ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(tag) || (interactiveRoles.has(role) && el.getAttribute('aria-disabled') !== 'true');
       if (isInteractive) {
         interactiveRects.push({ el, sel, rect });
         if (isMobile && (rect.width < 44 || rect.height < 44)) {
@@ -354,6 +377,11 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
   const colorSchemes = options.colorSchemes?.length ? [...options.colorSchemes] : undefined;
   const runs: DesignAuditSnapshot[] = [];
 
+  const willMutateViewport = options.preset === 'mobile-one-hand' || Boolean(viewports?.length);
+  if (willMutateViewport && page.viewportSize() === null) {
+    throw new BrowserError('INVALID_ARGUMENT', 'Cannot mutate viewport for design audit on a page with viewport=null because Playwright cannot restore viewport=null.');
+  }
+
   if (options.preset === 'mobile-one-hand') {
     const origViewport = page.viewportSize();
     const origScrollY = await page.evaluate(() => window.scrollY).catch(() => 0);
@@ -415,10 +443,11 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
     const vpList = viewports ?? [undefined];
     const csList = colorSchemes ?? [undefined];
     try {
+      if (options.checkReducedMotion) await page.emulateMedia({ reducedMotion: 'reduce' });
       for (const vp of vpList) {
         if (vp) await page.setViewportSize(VIEWPORT_SIZES[vp]);
         for (const cs of csList) {
-          if (cs) await page.emulateMedia({ colorScheme: cs });
+          if (cs) await page.emulateMedia({ colorScheme: cs, ...(options.checkReducedMotion ? { reducedMotion: 'reduce' } : {}) });
           await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
           const activeScheme = cs ?? (await page.evaluate(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
           runs.push(await auditCurrentView(page, activeScheme, maxIssues));
@@ -426,7 +455,9 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
       }
     } finally {
       if (origViewport) await page.setViewportSize(origViewport).catch(() => undefined);
-      if (colorSchemes) await page.emulateMedia({ colorScheme: null }).catch(() => undefined);
+      if (colorSchemes || options.checkReducedMotion) {
+        await page.emulateMedia({ ...(colorSchemes ? { colorScheme: null } : {}), ...(options.checkReducedMotion ? { reducedMotion: null } : {}) }).catch(() => undefined);
+      }
     }
   }
 
