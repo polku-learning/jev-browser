@@ -66,12 +66,12 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
   // One rAF loop measures FPS and probes the canvas on every frame. `seed` is the probe taken just before the
   // window, so motion between it and the first frame counts too. The canvas is read on each frame rather than
   // only at both ends of the window because periodic motion returns to its starting pose.
-  const measureMotion = async (durationMs: number, seed: number[] | null) => {
-    return page.evaluate(async ({ ms, sel, seed }) => {
+  const measureMotion = async (durationMs: number, seed: number[] | null, targetIndex?: number) => {
+    return page.evaluate(async ({ ms, sel, seed, idx }) => {
       const canvases = Array.from(document.querySelectorAll('canvas'));
       const target = sel
         ? document.querySelector<HTMLCanvasElement>(sel)
-        : canvases.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] ?? null;
+        : idx !== undefined ? canvases[idx] ?? null : canvases.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] ?? null;
       const probe = document.createElement('canvas');
       probe.width = 32;
       probe.height = 32;
@@ -118,14 +118,16 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
         p95FrameMs: Math.round(p95 * 100) / 100,
         changedPixelRatio: Math.round((changed / moved.length) * 1000) / 1000,
       };
-    }, { ms: durationMs, sel: selector, seed });
+    }, { ms: durationMs, sel: selector, seed, idx: targetIndex });
   };
 
   const sampleCanvas = async () => page.evaluate((sel) => {
     const canvases = Array.from(document.querySelectorAll('canvas'));
+    const sorted = [...canvases].sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
     const target = sel
       ? document.querySelector<HTMLCanvasElement>(sel)
-      : canvases.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] ?? null;
+      : sorted[0] ?? null;
+    const targetIndex = target ? canvases.indexOf(target) : -1;
     const hook = (globalThis as unknown as { __jevGpuHookV1?: CanvasInspectResult['telemetry'] }).__jevGpuHookV1;
     const telemetry = {
       hookInstalled: Boolean(hook),
@@ -138,13 +140,7 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
       return { found: false as const, canvasCount: canvases.length, telemetry };
     }
     const rect = target.getBoundingClientRect();
-    let contextType = 'unknown';
-    try {
-      if (target.getContext('webgl2')) contextType = 'webgl2';
-      else if (target.getContext('webgl')) contextType = 'webgl';
-      else if (target.getContext('webgpu')) contextType = 'webgpu';
-      else if (target.getContext('2d')) contextType = '2d';
-    } catch { /* context already locked to another type */ }
+    const contextType = 'unknown';
 
     // Downsample into 32x32 2D canvas for fast deterministic pixel statistics
     const probe = document.createElement('canvas');
@@ -210,6 +206,7 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
       },
       visual,
       pixels,
+      targetIndex,
       telemetry,
     };
   }, selector);
@@ -219,7 +216,7 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
     return { url: publicURL(page.url()), found: false, canvasCount: first.canvasCount, telemetry: first.telemetry };
   }
 
-  const perf = await measureMotion(motionWindowMs, first.pixels);
+  const perf = await measureMotion(motionWindowMs, first.pixels, first.targetIndex >= 0 ? first.targetIndex : undefined);
   const second = await sampleCanvas();
   const changedPixelRatio = perf.changedPixelRatio;
 
@@ -227,36 +224,42 @@ export async function inspectCanvas(page: Page, options: CanvasInspectOptions = 
   let bottleneck: CanvasInspectResult['bottleneck'];
   if (options.checkBottleneck) {
     const origSize = { width: first.canvas.width, height: first.canvas.height };
+    const targetIndex = first.targetIndex >= 0 ? first.targetIndex : undefined;
+    const resized = await page.evaluate(({ sel, w, h, idx }) => {
+      const canvases = Array.from(document.querySelectorAll('canvas'));
+      const target = sel
+        ? document.querySelector<HTMLCanvasElement>(sel)
+        : idx !== undefined ? canvases[idx] ?? null : null;
+      if (!target || w < 64 || h < 64) return false;
+      target.width = Math.max(32, Math.floor(w / 2));
+      target.height = Math.max(32, Math.floor(h / 2));
+      return true;
+    }, { sel: selector, w: origSize.width, h: origSize.height, idx: targetIndex });
     try {
-      await page.evaluate(({ sel, w, h }) => {
-        const canvases = Array.from(document.querySelectorAll('canvas'));
-        const target = sel
-          ? document.querySelector<HTMLCanvasElement>(sel)
-          : canvases.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] ?? null;
-        if (target && w >= 64 && h >= 64) {
-          target.width = Math.max(32, Math.floor(w / 2));
-          target.height = Math.max(32, Math.floor(h / 2));
-        }
-      }, { sel: selector, w: origSize.width, h: origSize.height });
-      // Same per-frame probe as the baseline so both FPS numbers carry the same overhead.
-      const halfPerf = await measureMotion(Math.min(motionWindowMs, 300), null);
-      const speedupRatio = perf.fps > 0 ? Math.round((halfPerf.fps / perf.fps) * 100) / 100 : 1;
-      const verdict = perf.fps >= 55 && halfPerf.fps >= 55
-        ? 'vsync_capped'
-        : speedupRatio >= 1.25
-          ? 'gpu_fill_bound'
-          : perf.fps > 0
-            ? 'cpu_or_draw_bound'
-            : 'inconclusive';
-      bottleneck = { verdict, baselineFps: perf.fps, halfResFps: halfPerf.fps, speedupRatio };
+      if (!resized) {
+        bottleneck = { verdict: 'inconclusive', baselineFps: perf.fps, halfResFps: perf.fps, speedupRatio: 1 };
+      } else {
+        const halfPerf = await measureMotion(Math.min(motionWindowMs, 300), null, targetIndex);
+        const speedupRatio = perf.fps > 0 ? Math.round((halfPerf.fps / perf.fps) * 100) / 100 : 1;
+        const verdict = perf.fps >= 55 && halfPerf.fps >= 55
+          ? 'vsync_capped'
+          : speedupRatio >= 1.25
+            ? 'gpu_fill_bound'
+            : perf.fps > 0
+              ? 'cpu_or_draw_bound'
+              : 'inconclusive';
+        bottleneck = { verdict, baselineFps: perf.fps, halfResFps: halfPerf.fps, speedupRatio };
+      }
     } finally {
-      await page.evaluate(({ sel, w, h }) => {
-        const canvases = Array.from(document.querySelectorAll('canvas'));
-        const target = sel
-          ? document.querySelector<HTMLCanvasElement>(sel)
-          : canvases.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] ?? null;
-        if (target) { target.width = w; target.height = h; }
-      }, { sel: selector, w: origSize.width, h: origSize.height }).catch(() => undefined);
+      if (resized) {
+        await page.evaluate(({ sel, w, h, idx }) => {
+          const canvases = Array.from(document.querySelectorAll('canvas'));
+          const target = sel
+            ? document.querySelector<HTMLCanvasElement>(sel)
+            : idx !== undefined ? canvases[idx] ?? null : null;
+          if (target) { target.width = w; target.height = h; }
+        }, { sel: selector, w: origSize.width, h: origSize.height, idx: targetIndex }).catch(() => undefined);
+      }
     }
   }
 
