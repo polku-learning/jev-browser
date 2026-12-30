@@ -129,6 +129,35 @@ export function normalizeTemporalInput(inputType: string, raw: string): string {
   return raw;
 }
 
+function isValidTemporalValue(inputType: string, value: string): boolean {
+  if (value === '') return true;
+  if (inputType === 'date') {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!m) return false;
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
+  }
+  if (inputType === 'time') {
+    const m = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+    return !!m && Number(m[1]) <= 23 && Number(m[2]) <= 59 && (m[3] === undefined || Number(m[3]) <= 59);
+  }
+  if (inputType === 'datetime-local') {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+    if (!m) return false;
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]) && Number(m[4]) <= 23 && Number(m[5]) <= 59 && (m[6] === undefined || Number(m[6]) <= 59);
+  }
+  if (inputType === 'month') {
+    const m = /^(\d{4})-(\d{2})$/.exec(value);
+    return !!m && Number(m[2]) >= 1 && Number(m[2]) <= 12;
+  }
+  if (inputType === 'week') {
+    const m = /^(\d{4})-W(\d{2})$/.exec(value);
+    return !!m && Number(m[2]) >= 1 && Number(m[2]) <= 53;
+  }
+  return true;
+}
+
 async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
   const readMeta = (el: Element) => {
     if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
@@ -140,10 +169,7 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
     .catch(() => ({ tag: 'other' as const, type: '', value: '' }));
 
   const value = meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) ? normalizeTemporalInput(meta.type, rawText) : rawText;
-
-  if (meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) && meta.value !== '' && meta.value !== value) {
-    await target.fill('', time).catch(() => undefined);
-  }
+  if (meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) && !isValidTemporalValue(meta.type, value)) throw new BrowserError('INVALID_ARGUMENT', `Invalid ${meta.type} value: ${value}`);
   await target.fill(value, time);
 
   if (meta.tag === 'input' || meta.tag === 'textarea') {
@@ -292,7 +318,19 @@ export class NativeBrowser extends BrowserEvents {
       case 'drag': {
         const a = await this.target({ target: c.startTarget, ref: c.startRef, frame: c.frame });
         const b = await this.target({ target: c.endTarget, ref: c.endRef, frame: c.frame });
-        return this.action(async () => { await a.hover(time); await page.mouse.down(); try { await b.hover(time); } finally { await page.mouse.up(); } });
+        return this.action(async () => {
+          await a.hover(time);
+          await page.mouse.down();
+          try {
+            await b.hover(time);
+            const box = 'count' in b ? await (b as Locator).boundingBox().catch(() => null) : await (b as ElementHandle<Element>).evaluate(el => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }).catch(() => null);
+            if (box && box.width > 0 && box.height > 0) {
+              await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+              await page.mouse.move(box.x + box.width / 2 + 1, box.y + box.height / 2);
+              await b.hover(time);
+            }
+          } finally { await page.mouse.up(); }
+        });
       }
       case 'wait_for': {
         const deadline = performance.now() + op.timeoutMs;
@@ -442,7 +480,7 @@ export class NativeBrowser extends BrowserEvents {
           switch (c.property) {
             case 'url': return page.url(); case 'title': return page.title();
             case 'visible': return t!.isVisible(); case 'hidden': return !(await t!.isVisible());
-            case 'enabled': return t!.isEnabled(); case 'checked': return t!.isChecked();
+            case 'enabled': return t!.isEnabled(); case 'checked': return ('count' in t! ? (t as Locator).evaluate(el => el instanceof HTMLInputElement && el.type === 'checkbox' && el.indeterminate ? 'mixed' : el instanceof HTMLInputElement ? el.checked : undefined) : (t as ElementHandle<Element>).evaluate(el => el instanceof HTMLInputElement && el.type === 'checkbox' && el.indeterminate ? 'mixed' : el instanceof HTMLInputElement ? el.checked : undefined));
             case 'text': return t!.textContent(); case 'value': return readNativeValue(t!);
             case 'count': return 'count' in t! ? (t as Locator).count() : (await (t as ElementHandle<Element>).evaluate(e => e.isConnected)) ? 1 : 0;
           }
