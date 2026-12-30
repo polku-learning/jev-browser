@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import type { Page } from 'playwright-core';
 import type { z } from 'zod';
 import type { DecisionEngine } from './decision.js';
