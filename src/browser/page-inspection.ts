@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Page } from 'playwright-core';
+import type { Frame, Page } from 'playwright-core';
+import type { DomRuntimeHandle } from '../dom-runtime.js';
 import type { FrameActiveElement } from '../dom-inspect.js';
 import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
@@ -170,6 +171,11 @@ export async function extractPageContent(
       });
     };
     const stale = () => new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being read. Observe again.', { retryable: true });
+    const navigated = new Set<Frame>();
+    const documents = new Map<Frame, DomRuntimeHandle>();
+    let navigationEpoch = 0;
+    const onNavigation = (frame: Frame) => { navigated.add(frame); navigationEpoch++; };
+    page.on('framenavigated', onNavigation);
     try {
       const headings: string[] = [];
       const textSegments: string[] = [];
@@ -177,8 +183,10 @@ export async function extractPageContent(
       const mainFrame = page.mainFrame();
       for (const frame of frameURLs.keys()) {
         options.signal?.throwIfAborted();
-        const content = await runJevDomInFrame(page, frame, runtime => runtime.readFrameContent(), options.signal);
-        if (!content) throw stale();
+        const read = await runJevDomInFrame(page, frame, runtime => runtime.readFrameContent(), options.signal);
+        if (!read) throw stale();
+        documents.set(frame, read.runtimeHandle);
+        const content = read.value;
         if (frame === mainFrame) title = content.title;
         for (const heading of content.headings) {
           if (headings.length < 20) headings.push(heading);
@@ -187,6 +195,15 @@ export async function extractPageContent(
       }
       options.signal?.throwIfAborted();
       if (pageChanged()) throw stale();
+      // A Frame object and its URL survive a full same-URL navigation. The runtime handle belongs to the actual document that supplied the content.
+      const epoch = navigationEpoch;
+      for (const frame of navigated) {
+        options.signal?.throwIfAborted();
+        const handle = documents.get(frame);
+        if (handle && !(await handle.evaluate(() => true).catch(() => false))) throw stale();
+      }
+      options.signal?.throwIfAborted();
+      if (epoch !== navigationEpoch || pageChanged()) throw stale();
       const raw = textSegments.join('\n\n').trim();
       const truncated = raw.length > maxChars;
       return {
@@ -206,6 +223,8 @@ export async function extractPageContent(
       const remaining = options.deadline === undefined ? Infinity : options.deadline - performance.now();
       if (remaining <= 0) throw new BrowserError('STALE_SNAPSHOT', 'Page kept navigating while it was being read. Observe again.', { retryable: true });
       await delay(Math.min(50 * attempt, remaining), undefined, { signal: options.signal });
+    } finally {
+      page.off('framenavigated', onNavigation);
     }
   }
 }
@@ -313,7 +332,7 @@ async function collectDomDiagnostics(page: Page) {
   let fallbackChildActive: FrameActiveElement | null = null;
 
   for (const frame of pageFrames) {
-    const stats = await runJevDomInFrame(page, frame, runtime => runtime.diagnoseFrame());
+    const stats = (await runJevDomInFrame(page, frame, runtime => runtime.diagnoseFrame()))?.value;
     if (!stats) continue;
     if (frame === mainFrame) {
       readyState = stats.readyState;

@@ -5,7 +5,7 @@ import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty }
 import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
 import { sameRouteIdentity } from './url-identity.js';
 import type * as DOM from './dom.js';
-import { withDomRuntime } from './dom-runtime.js';
+import { withDomRuntime, type DomRuntimeHandle } from './dom-runtime.js';
 
 export function publicURL(value: string): string {
   return sanitizePublicUrl(value);
@@ -432,16 +432,17 @@ export async function semanticWithinScope(ref:{frame:Frame;handle:ElementHandle<
 }
 
 /** Run a JevDOM callback in a frame via the Playwright-owned JSHandle runtime, skipping detached child frames. */
+/** The returned runtime handle is borrowed from the cache and identifies the actual document used by the read. */
 export async function runJevDomInFrame<R>(
   page: Page,
   frame: Frame,
   fn: (runtime: typeof DOM) => R,
   signal?: AbortSignal,
-): Promise<R | undefined> {
+): Promise<{ value: R; runtimeHandle: DomRuntimeHandle } | undefined> {
   signal?.throwIfAborted();
   if (frame !== page.mainFrame() && frame.isDetached()) return undefined;
   try {
-    return await withDomRuntime(frame, dom => dom.evaluate(fn), signal);
+    return await withDomRuntime(frame, async dom => ({ value: await dom.evaluate(fn), runtimeHandle: dom }), signal);
   } catch (error) {
     signal?.throwIfAborted();
     if (
