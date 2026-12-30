@@ -304,8 +304,9 @@ test('OpenAIDecisionEngine.prepareRequest compacts before decideFrontier chunkin
   assert.deepEqual(seenPayloads[0], seenPayloads[1], 'frontier and direct decide() must send identical compacted payloads');
   assert.deepEqual(Object.keys(seenPayloads[0].questions), ['action', 'action_effect']);
   assert.equal(Object.hasOwn(seenPayloads[0].state, 'actions'), false);
-  assert.equal(Object.hasOwn(seenPayloads[0].state, 'empty'), false);
-  assert.equal(Object.hasOwn(seenPayloads[0].state, 'disabled'), false);
+  assert.equal(seenPayloads[0].state.empty, '');
+  assert.equal(seenPayloads[0].state.disabled, false);
+  assert.deepEqual(seenPayloads[0].state.list, []);
   assert.equal(seenPayloads[0].state.flag, false);
 });
 

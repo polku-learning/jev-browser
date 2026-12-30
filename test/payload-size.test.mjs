@@ -30,7 +30,6 @@ function wire(){
 }
 // Element refs carry a per-snapshot nonce; everything else must match byte for byte, in the same key order.
 const text=value=>JSON.stringify(value).replace(/"(id|sourceId)":"r[0-9a-f]+_/g,'"$1":"');
-const withoutMainFrame=value=>JSON.parse(JSON.stringify(value,(key,child)=>key==='frame'&&child===0?undefined:child));
 
 test('act/observe leave link URLs out and send the built request with only frame 0 omitted',async t=>{
   const seam=engine(()=> '__none__');
@@ -47,13 +46,13 @@ test('act/observe leave link URLs out and send the built request with only frame
   assert.ok(bytes(small)<90_000,`${bytes(small)} bytes`);
   assert.ok(!JSON.stringify(body).includes('/customers/7/details'));
   assert.ok(!request.state.page.texts.some(source=>source.attribute==='href'));
-  assert.ok(request.state.page.texts.some(source=>source.frame===0));
+  assert.ok(request.state.page.texts.some(source=>!Object.hasOwn(source,'frame')));
   assert.ok(!/"frame":0\b/.test(JSON.stringify(small)));
   // Row contexts, default-valued flags and key order are untouched.
   assert.match(JSON.stringify(small),/"context":"Customer 7 Example Holdings/);
   assert.match(JSON.stringify(small),/"disabled":false/);
-  assert.equal(text(small.state),text(withoutMainFrame(request.state)));
-  assert.equal(text(small.questions),text(withoutMainFrame(request.questions)));
+  assert.equal(text(small.state),text(request.state));
+  assert.equal(text(small.questions),text(request.questions));
 });
 
 test('extract keeps link URLs on the wire',async t=>{
@@ -65,11 +64,11 @@ test('extract keeps link URLs on the wire',async t=>{
   assert.ok(JSON.stringify(request).includes('http://fixture.test/customers/7/details'));
 });
 
-test('the wire form only omits frame 0 and keeps every other field in order',()=>{
+test('the wire form preserves caller JSON in field order even when it looks like DOM metadata',()=>{
   const request={state:{page:{texts:[{id:'a',frame:0,text:'One',context:'Row',role:'cell'},{id:'b',frame:1,text:'Two',context:'Row',role:'cell'}]}},
     questions:{action:{type:'choice',instructions:'Choose',criteria:{a:{kind:'click',target:{id:'e',role:'button',name:'Save',context:'Row',frame:0,disabled:false}},__none__:'No match'}}}};
   const sent=wireDecisionRequest(request);
-  assert.equal(JSON.stringify(sent),'{"state":{"page":{"texts":[{"id":"a","text":"One","context":"Row","role":"cell"},{"id":"b","frame":1,"text":"Two","context":"Row","role":"cell"}]}},"questions":{"action":{"type":"choice","instructions":"Choose","criteria":{"a":{"kind":"click","target":{"id":"e","role":"button","name":"Save","context":"Row","disabled":false}},"__none__":"No match"}}}}');
+  assert.equal(JSON.stringify(sent),JSON.stringify(request));
   // The caller's request is not mutated.
   assert.equal(request.state.page.texts[0].frame,0);
   const plain={state:{screen:'synthetic'},questions:{q:{type:'choice',instructions:'x',criteria:{a:'A'}}}};

@@ -35,37 +35,7 @@ const SYSTEM_PROMPT = [
 
 const ACTION_EFFECT_KEY = 'action_effect';
 
-const DEFAULT_FALSE_METADATA_KEYS = new Set([
-  'disabled',
-  'readOnly',
-  'required',
-  'expanded',
-  'fillable',
-  'multiple',
-  'selected',
-]);
-
-/**
- * System One models fan out `effect_<id>` for every candidate action so all questions stay independent.
- * Autoregressive OpenAI-compatible models perform far better and cheaper when those N questions are
- * collapsed into a single `action_effect` question for whichever choice the model picks in `action`.
- */
-/** Strip default-false structural element metadata and empty fields from wire state to cut OpenAI input tokens without hiding semantic false booleans. */
-function compactWireValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(compactWireValue);
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v === undefined || v === '') continue;
-      if (v === false && DEFAULT_FALSE_METADATA_KEYS.has(k)) continue;
-      if (Array.isArray(v) && v.length === 0) continue;
-      out[k] = compactWireValue(v);
-    }
-    return out;
-  }
-  return value;
-}
-
+/** Collapse internally redundant action-effect questions without changing caller-owned JSON. */
 function collapseEffectQuestions(request: DecisionRequest): {
   compact: DecisionRequest;
   effectKeys: string[];
@@ -92,11 +62,18 @@ function collapseEffectQuestions(request: DecisionRequest): {
   // `state.actions` duplicates `questions.action.criteria` solely for fanned-out `effect_*` questions.
   // Once collapsed into `action_effect`, stripping `state.actions` saves ~25-40% input tokens with zero info loss.
   let compactState = request.state;
-  if (compactState && typeof compactState === 'object' && !Array.isArray(compactState) && Object.hasOwn(compactState, 'actions')) {
-    const { actions: _dropped, ...restState } = compactState as Record<string, unknown>;
-    compactState = restState as DecisionRequest['state'];
+  if (compactState && typeof compactState === 'object' && !Array.isArray(compactState)) {
+    const actions = compactState.actions;
+    const criteria = request.questions.action!.criteria;
+    if (actions && typeof actions === 'object' && !Array.isArray(actions)) {
+      const entries = Object.entries(actions);
+      if (entries.length && entries.every(([key, action]) => Object.hasOwn(criteria, key) && JSON.stringify(action) === JSON.stringify(criteria[key]))) {
+        const { actions: _dropped, ...restState } = compactState;
+        compactState = restState;
+      }
+    }
   }
-  return { compact: { state: compactWireValue(compactState) as DecisionRequest['state'], questions: compactQuestions }, effectKeys };
+  return { compact: { state: compactState, questions: compactQuestions }, effectKeys };
 }
 
 function expandEffectAnswers(
@@ -230,11 +207,8 @@ export class OpenAIDecisionEngine implements DecisionEngine {
   prepareRequest(request: DecisionRequest): PreparedDecisionRequest {
     const wired = wireDecisionRequest(request);
     const { compact, effectKeys } = collapseEffectQuestions(wired);
-    const compacted: DecisionRequest = effectKeys.length
-      ? compact
-      : { state: compactWireValue(compact.state) as DecisionRequest['state'], questions: compact.questions };
     return {
-      request: compacted,
+      request: compact,
       finalize: result => ({
         ...result,
         answers: expandEffectAnswers(result.answers, effectKeys, request),
