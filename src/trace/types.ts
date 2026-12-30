@@ -92,7 +92,7 @@ export interface TraceReplayAdapter {
   readonly environment?: Readonly<Record<string, TraceEnvironmentHandler>> | TraceEnvironmentHandler;
   /** Fault hooks for `trace.fault`, either a map by fault key or a catch-all function. May return teardown callbacks. */
   readonly faults?: Readonly<Record<string, TraceFaultHandler>> | TraceFaultHandler;
-  /** Deterministic DOM/extracted state observer compared against `trace.init` and `step.state`. */
+  /** Deterministic DOM/extracted state observer compared against `trace.init` and `step.state`. A required step with no state needs `verify` before it can execute. */
   readonly observe?: (ctx: TraceOracleContext) => Promise<unknown> | unknown;
   /** Deterministic post-init and post-step verifier (`until`, Playwright assertions, or structured verdict). */
   readonly verify?: (ctx: TraceOracleContext) => Promise<TraceOracleVerdict | void> | TraceOracleVerdict | void;

@@ -35,6 +35,97 @@ function makeSinglePageHtml() {
 </html>`;
 }
 
+test('a known missing required step oracle stops before actor resolution or either kind of effect', async t => {
+  for (const kind of ['action', 'environment']) {
+    await t.test(kind, async () => {
+      const effects = [];
+      const resolutions = [];
+      let count = 0;
+      await assert.rejects(replayTrace({
+          init: { count: 0 },
+          fault: 'record',
+          steps: [
+            { kind: 'environment', action: 'valid', state: { count: 1 } },
+            { kind, action: 'missing-state', actor: 'next' },
+            { kind: 'action', action: 'later', state: { count: 3 } },
+          ],
+        }, {
+          actorResolver: (_actor, step) => {
+            resolutions.push(step?.action ?? 'initial');
+            return { isClosed: false, page: { isClosed: () => false, url: () => 'about:blank' } };
+          },
+          actions: ({ step }) => { effects.push(step.action); count++; },
+          environment: ({ step }) => {
+            effects.push(step.action);
+            count++;
+            return () => { effects.push('cleanup ' + step.action); };
+          },
+          faults: { record: () => {
+            effects.push('fault');
+            return () => { effects.push('cleanup fault'); };
+          } },
+          observe: () => ({ count }),
+        }, { throwOnFailure: true }), error => {
+        assert.equal(error.details?.failure?.phase, 'oracle');
+        assert.equal(error.details?.failure?.stepIndex, 1);
+        assert.equal(error.details?.failure?.action, 'missing-state');
+        assert.equal(error.details?.failure?.actor, 'next');
+        assert.deepEqual(error.details?.completedSteps?.map(step => step.action), ['valid']);
+        assert.equal(error.details?.cleanupCount, 2);
+        return true;
+      });
+      assert.equal(count, 1);
+      assert.deepEqual(effects, ['fault', 'valid', 'cleanup valid', 'cleanup fault']);
+      assert.deepEqual(resolutions, ['initial', 'initial', 'valid']);
+    });
+  }
+});
+
+test('step oracle availability preserves explicit opt-out, null expected state, and real post-effect verification', async () => {
+  const browser = { isClosed: false, page: { isClosed: () => false, url: () => 'about:blank' } };
+  const missing = { init: 0, steps: [{ kind: 'action', action: 'write' }] };
+  for (const [options, expectedWrites] of [
+    [{ allowUnverified: true }, 1],
+    [{ requireOracle: false }, 1],
+    [{ allowUnverified: true, requireOracle: true }, 0],
+  ]) {
+    let writes = 0;
+    const result = await replayTrace(missing, {
+      browser,
+      actions: () => { writes++; },
+      observe: () => writes,
+    }, options);
+    assert.equal(writes, expectedWrites);
+    assert.equal(result.ok, expectedWrites === 1);
+  }
+  let writes = 0;
+  const verification = [];
+  const verified = await replayTrace(missing, {
+    browser,
+    actions: () => { writes++; },
+    verify: ({ phase }) => {
+      verification.push([phase, writes]);
+      return phase === 'init' ? { ok: true } : { ok: false, message: 'actual divergence' };
+    },
+  });
+  assert.equal(verified.ok, false);
+  assert.equal(verified.failure.message, 'actual divergence');
+  assert.deepEqual(verification, [['init', 0], ['step', 1]]);
+  assert.equal(writes, 1);
+
+  writes = 0;
+  const observed = await replayTrace({
+    init: 0,
+    steps: [{ kind: 'action', action: 'write', state: null }],
+  }, {
+    browser,
+    actions: () => { writes++; },
+    observe: () => writes === 0 ? 0 : null,
+  });
+  assert.equal(observed.ok, true);
+  assert.equal(writes, 1);
+});
+
 describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks', () => {
   test('Flow 4: post-step oracle mismatch emits structured, redacted diagnostics and supports throwOnFailure', async () => {
     const site = await httpServer((_req, res) => {

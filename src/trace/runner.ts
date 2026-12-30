@@ -12,6 +12,7 @@ import {
   errorMessage,
   isOracleRequired,
   makeFailure,
+  missingOracleMessage,
   resolveActionHandler,
   resolveBrowserForStep,
   resolveEnvironmentHandler,
@@ -172,6 +173,13 @@ export async function replayTrace(
         const stepStart = Date.now();
         const actor = step.actor ?? adapter.defaultActor;
         let stepBrowser: JevBrowser | undefined;
+        const missing = missingOracleMessage({
+          adapter, phase: 'step', stepIndex: i, expectedState: step.state, requireOracle,
+        });
+        if (missing) {
+          primaryFailure = makeFailure('oracle', i, step, actor, missing, stepBrowser, snapshotActors(adapter), completedSteps);
+          break;
+        }
 
         try {
           if (step.kind === 'action') {
