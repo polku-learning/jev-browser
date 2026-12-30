@@ -27,6 +27,8 @@ test('design_audit applies checkReducedMotion across viewport/colorScheme matrix
   assert.equal(standalone.runs.length, 1);
   assert.equal(standalone.runs[0].summary.byKind.reduced_motion_ignored, 1);
 
+  const initialReduced = await page.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
   const matrix = await runDesignAudit(page, {
     viewports: ['mobile', 'desktop'],
     colorSchemes: ['light', 'dark'],
@@ -38,7 +40,7 @@ test('design_audit applies checkReducedMotion across viewport/colorScheme matrix
   }
 
   const reducedAfter = await page.evaluate(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  assert.equal(reducedAfter, false, 'reducedMotion media emulation must be restored after matrix run');
+  assert.equal(reducedAfter, initialReduced, 'reducedMotion media emulation must be restored after matrix run');
   assert.deepEqual(page.viewportSize(), { width: 800, height: 600 });
 });
 

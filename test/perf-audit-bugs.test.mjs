@@ -128,11 +128,18 @@ test('perf_audit reports effective throttle=none and warning when CDP mobile thr
   assert.equal(noneRes.requestedThrottle, undefined);
   assert.equal(noneRes.throttleWarning, undefined);
 
-  // Successful Chromium CDP mobile throttling control
+  // Mobile throttling: Chromium supports CDP throttling; WebKit/Firefox report effective none with warning (#259).
   const mobileRes = await runPerfAudit(page, { sampleFpsMs: 100, throttle: 'mobile' });
-  assert.equal(mobileRes.throttle, 'mobile');
-  assert.equal(mobileRes.requestedThrottle, undefined);
-  assert.equal(mobileRes.throttleWarning, undefined);
+  const browserName = browser.browserType().name();
+  if (browserName === 'chromium') {
+    assert.equal(mobileRes.throttle, 'mobile');
+    assert.equal(mobileRes.requestedThrottle, undefined);
+    assert.equal(mobileRes.throttleWarning, undefined);
+  } else {
+    assert.equal(mobileRes.throttle, 'none');
+    assert.equal(mobileRes.requestedThrottle, 'mobile');
+    assert.ok(mobileRes.throttleWarning && mobileRes.throttleWarning.includes('unthrottled'));
+  }
 
   // Failed CDP setup (e.g. non-Chromium browser or unsupported CDP session)
   const pageWithBrokenCdp = new Proxy(page, {
