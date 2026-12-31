@@ -307,6 +307,10 @@ test('wait_for page-level negative wait fails closed for relational and function
   await assert.rejects(core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
   await assert.rejects(core.native({ command: 'wait_for', target: '#host:is(:has(.loading))', state: 'hidden' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
   await assert.rejects(core.native({ command: 'wait_for', target: '#host:where(:has(.loading))', state: 'detached' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
+  await assert.rejects(core.native({ command: 'wait_for', target: '#host:h\\000061s(.loading)', state: 'hidden' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
+  await assert.rejects(core.native({ command: 'wait_for', target: '#host:h\\000061s(.loading)', state: 'detached' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
+  await assert.rejects(core.native({ command: 'wait_for', target: '#host:/**/has(.loading)', state: 'hidden' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
+  await assert.rejects(core.native({ command: 'wait_for', target: '#host:/**/has(.loading)', state: 'detached' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
 
   await page.evaluate(() => {
     document.querySelector('#host').shadowRoot.innerHTML = '';
@@ -322,6 +326,14 @@ test('wait_for page-level negative wait fails closed for relational and function
   );
   await assert.rejects(
     core.native({ command: 'wait_for', target: '#missing:not(.absent)', state: 'detached' }, { timeoutMs: 500 }),
+    error => error.code === 'OBSERVATION_LIMIT' && error.retryable === false && /frame/i.test(error.message),
+  );
+  await assert.rejects(
+    core.native({ command: 'wait_for', target: '#host:h\\000061s(.loading)', state: 'hidden' }, { timeoutMs: 500 }),
+    error => error.code === 'OBSERVATION_LIMIT' && error.retryable === false && /frame/i.test(error.message),
+  );
+  await assert.rejects(
+    core.native({ command: 'wait_for', target: '#host:/**/has(.loading)', state: 'detached' }, { timeoutMs: 500 }),
     error => error.code === 'OBSERVATION_LIMIT' && error.retryable === false && /frame/i.test(error.message),
   );
   assert.equal((await core.native({ command: 'wait_for', target: '#host:has(.loading)', state: 'detached', frame: 0 }, { timeoutMs: 500 })).status, 'complete');
