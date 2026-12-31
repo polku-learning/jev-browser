@@ -3,6 +3,7 @@ import { BrowserError } from './errors.js';
 
 const detachedFrameError = /Frame (?:was|has been) detached|Execution context was destroyed/;
 const cssCombinatorPattern = /[\s>+~]/;
+const cssFunctionalPseudoPattern = /:(?:has|is|where|not|matches|host|host-context|slotted)\(/i;
 
 function attachedFrames(page: Page): Frame[] {
   return page.frames().filter(frame => !frame.isDetached());
@@ -75,7 +76,7 @@ export async function pageTargetAbsent(page: Page, selector: string, state: 'hid
   if (mainFrame.isDetached()) return false;
 
   const cssSelector = selector.startsWith('css=') && !selector.includes('>>') ? selector.slice(4) : selector;
-  const hasCombinator = cssCombinatorPattern.test(cssSelector.trim());
+  const mayDivergeAcrossShadow = cssCombinatorPattern.test(cssSelector.trim()) || cssFunctionalPseudoPattern.test(cssSelector);
 
   let probe: CrossFrameProbe;
   try {
@@ -170,7 +171,7 @@ export async function pageTargetAbsent(page: Page, selector: string, state: 'hid
   if (probe.kind === 'present') return false;
 
   const framesAfter = attachedFrames(page);
-  const selectorUnsupported = probe.kind === 'unsupported-selector' || (probe.hasShadowRoot && hasCombinator);
+  const selectorUnsupported = probe.kind === 'unsupported-selector' || (probe.hasShadowRoot && mayDivergeAcrossShadow);
   if (
     !selectorUnsupported
     && probe.kind === 'checked'
