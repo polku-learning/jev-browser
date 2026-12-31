@@ -4,7 +4,7 @@ import type { ElementHandle, Frame, Locator, Page, Route } from 'playwright-core
 import { BrowserError } from './errors.js';
 import { clickOrActivateHiddenCheckable, setCheckedOrActivateHiddenCheckable } from './checkable-activation.js';
 import { normalizeEditableText } from './editable-text.js';
-import { frameHasVisibleText, frameMatchesTarget } from './frame-visibility.js';
+import { frameHasVisibleText, frameMatchesTarget, pageTargetAbsent } from './frame-visibility.js';
 import { publicURL } from './observation.js';
 import { BrowserEvents } from './browser-events.js';
 import type { ParsedNativeCommand } from './native-schemas.js';
@@ -345,12 +345,11 @@ export class NativeBrowser extends BrowserEvents {
           const state = c.state ?? 'visible';
           const wantPresent = state === 'visible' || state === 'attached';
           await waitForCondition(async () => {
+            if (!wantPresent) return pageTargetAbsent(page, selector, state);
             for (const frame of attachedFrames(page)) {
-              const matched = await frameMatchesTarget(frame, selector, state);
-              if (wantPresent && matched) return true;
-              if (!wantPresent && matched) return false;
+              if (await frameMatchesTarget(frame, selector, state)) return true;
             }
-            return !wantPresent;
+            return false;
           }, deadline, op.signal);
         }
         return { status: 'complete', reason: 'verified' };

@@ -126,3 +126,161 @@ test('wait_for hidden selector does not falsely complete while matching rows reo
   assert.ok(result.swaps > 0);
   assert.equal(result.invariant, true);
 });
+
+test('wait_for hidden selector does not falsely complete when two same-origin iframes synchronously swap visibility', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent(`
+    <iframe id="a" srcdoc='<p class="loading">Loading first</p>'></iframe>
+    <iframe id="b" srcdoc='<p class="loading" hidden>Loading second</p>'></iframe>
+  `);
+  await page.frameLocator('#a').locator('.loading').waitFor({ state: 'attached' });
+  await page.frameLocator('#b').locator('.loading').waitFor({ state: 'attached' });
+
+  await assert.rejects(core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 200 }), { code: 'TIMEOUT' });
+  assert.equal((await core.native({ command: 'wait_for', target: '.loading', state: 'visible' }, { timeoutMs: 500 })).status, 'complete');
+
+  await page.evaluate(() => {
+    const a = document.querySelector('#a').contentDocument.querySelector('.loading');
+    const b = document.querySelector('#b').contentDocument.querySelector('.loading');
+    window.count = 0;
+    window.invariant = true;
+    window.timer = setInterval(() => {
+      if (a.hidden) {
+        a.hidden = false;
+        b.hidden = true;
+      } else {
+        b.hidden = false;
+        a.hidden = true;
+      }
+      window.count++;
+      window.invariant &&= (!a.hidden || !b.hidden)
+        && (a.getBoundingClientRect().height > 0 || b.getBoundingClientRect().height > 0);
+    }, 1);
+  });
+
+  let falseCompletes = 0;
+  for (let i = 0; i < 40; i++) {
+    try {
+      await core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 190 });
+      falseCompletes++;
+    } catch (error) {
+      assert.equal(error.code, 'TIMEOUT');
+      assert.equal(error.retryable, true);
+    }
+  }
+
+  const positive = await core.native({ command: 'wait_for', target: '.loading', state: 'visible' }, { timeoutMs: 2000 });
+  assert.equal(positive.status, 'complete');
+
+  const stats = await page.evaluate(() => {
+    clearInterval(window.timer);
+    const a = document.querySelector('#a').contentDocument.querySelector('.loading');
+    const b = document.querySelector('#b').contentDocument.querySelector('.loading');
+    a.hidden = true;
+    b.hidden = true;
+    return { count: window.count, invariant: window.invariant };
+  });
+
+  assert.equal(falseCompletes, 0);
+  assert.ok(stats.count > 0);
+  assert.equal(stats.invariant, true);
+
+  const afterStop = await core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 1000 });
+  assert.equal(afterStop.status, 'complete');
+  assert.equal(afterStop.reason, 'verified');
+});
+
+test('wait_for detached selector does not falsely complete when two same-origin iframes synchronously swap attachment', async t => {
+  const { page, core } = await setupBrowser(t);
+  await page.setContent(`
+    <iframe id="a" srcdoc='<p class="loading">Loading first</p>'></iframe>
+    <iframe id="b" srcdoc='<div id="host"></div>'></iframe>
+  `);
+  await page.frameLocator('#a').locator('.loading').waitFor({ state: 'attached' });
+  await page.frameLocator('#b').locator('#host').waitFor({ state: 'attached' });
+
+  await page.evaluate(() => {
+    const docA = document.querySelector('#a').contentDocument;
+    const docB = document.querySelector('#b').contentDocument;
+    window.swapCount = 0;
+    window.swapTimer = setInterval(() => {
+      const inA = docA.querySelector('.loading');
+      const inB = docB.querySelector('.loading');
+      if (inA) {
+        const next = docB.createElement('p');
+        next.className = 'loading';
+        next.textContent = 'Loading B';
+        docB.body.appendChild(next);
+        inA.remove();
+      } else if (inB) {
+        const next = docA.createElement('p');
+        next.className = 'loading';
+        next.textContent = 'Loading A';
+        docA.body.appendChild(next);
+        inB.remove();
+      }
+      window.swapCount++;
+    }, 1);
+  });
+
+  let falseCompletes = 0;
+  for (let i = 0; i < 20; i++) {
+    try {
+      await core.native({ command: 'wait_for', target: '.loading', state: 'detached' }, { timeoutMs: 150 });
+      falseCompletes++;
+    } catch (error) {
+      assert.equal(error.code, 'TIMEOUT');
+      assert.equal(error.retryable, true);
+    }
+  }
+
+  const swapCount = await page.evaluate(() => {
+    clearInterval(window.swapTimer);
+    document.querySelector('#a').contentDocument.querySelectorAll('.loading').forEach(el => el.remove());
+    document.querySelector('#b').contentDocument.querySelectorAll('.loading').forEach(el => el.remove());
+    return window.swapCount;
+  });
+
+  assert.equal(falseCompletes, 0);
+  assert.ok(swapCount > 0);
+  const afterDetach = await core.native({ command: 'wait_for', target: '.loading', state: 'detached' }, { timeoutMs: 500 });
+  assert.equal(afterDetach.status, 'complete');
+  assert.equal(afterDetach.reason, 'verified');
+});
+
+test('wait_for page-level negative wait surfaces OBSERVATION_LIMIT when cross-origin iframes prevent coherent verification', async t => {
+  const childServer = await httpServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end('<!doctype html><html><body><p class="loading">Cross-origin loading</p></body></html>');
+  });
+  t.after(() => childServer.close());
+
+  const hostServer = await httpServer((_req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(`<!doctype html><html><body><p class="loading" hidden>Host hidden</p><iframe src="${childServer.url}"></iframe></body></html>`);
+  });
+  t.after(() => hostServer.close());
+
+  const { page, core } = await setupBrowser(t);
+  await core.goto(hostServer.url);
+  await core.native({ command: 'wait_for', text: 'Cross-origin loading' }, { timeoutMs: 3000 });
+
+  const childFrame = page.frames().find(frame => frame.url().startsWith(childServer.url));
+  assert.ok(childFrame);
+  const childIndex = page.frames().indexOf(childFrame);
+
+  assert.equal((await core.native({ command: 'wait_for', target: '.loading', state: 'visible' }, { timeoutMs: 500 })).status, 'complete');
+  await assert.rejects(core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 200 }), { code: 'TIMEOUT', retryable: true });
+
+  await childFrame.evaluate(() => {
+    document.querySelectorAll('.loading').forEach(el => { el.hidden = true; });
+  });
+
+  await assert.rejects(
+    core.native({ command: 'wait_for', target: '.loading', state: 'hidden' }, { timeoutMs: 500 }),
+    error => error.code === 'OBSERVATION_LIMIT' && error.retryable === false && /frame/i.test(error.message),
+  );
+
+  assert.equal((await core.native({ command: 'wait_for', target: '.loading', state: 'hidden', frame: 0 }, { timeoutMs: 500 })).status, 'complete');
+  assert.equal((await core.native({ command: 'wait_for', target: '.loading', state: 'hidden', frame: childIndex }, { timeoutMs: 500 })).status, 'complete');
+});

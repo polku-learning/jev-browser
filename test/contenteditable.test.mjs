@@ -33,7 +33,7 @@ test('native value assertion preserves embedded U+200B contenteditable text', as
   await core.native({ command: 'assert', target: '#zwsp', property: 'value', expected: 'Alpha\u200BBeta' });
   await core.native({ command: 'assert', target: '#plain', property: 'value', expected: 'AlphaBeta' });
   await assert.rejects(
-    () => core.native({ command: 'assert', target: '#zwsp', property: 'value', expected: 'AlphaBeta' }, { timeoutMs: 300 }),
+    () => core.native({ command: 'assert', target: '#zwsp', property: 'value', expected: 'AlphaBeta' }, { timeoutMs: 1500 }),
     { code: 'ASSERTION_FAILED' },
   );
 });
