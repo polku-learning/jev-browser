@@ -76,7 +76,7 @@ export async function pageTargetAbsent(page: Page, selector: string, state: 'hid
   if (mainFrame.isDetached()) return false;
 
   const cssSelector = selector.startsWith('css=') && !selector.includes('>>') ? selector.slice(4) : selector;
-  const mayDivergeAcrossShadow = cssCombinatorPattern.test(cssSelector.trim()) || cssFunctionalPseudoPattern.test(cssSelector);
+  const mayDivergeAcrossShadow = cssCombinatorPattern.test(cssSelector.trim()) || cssFunctionalPseudoPattern.test(cssSelector) || cssSelector.includes('\\') || cssSelector.includes('/*');
 
   let probe: CrossFrameProbe;
   try {
